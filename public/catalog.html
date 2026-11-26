@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Menú & Catálogo Digital</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Plus Jakarta Sans', sans-serif; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 999px; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col pb-16">
+
+  <!-- Header Banner -->
+  <header class="bg-slate-900 border-b border-slate-800 p-4 sticky top-0 z-30 shadow-lg backdrop-blur-md bg-slate-900/90">
+    <div class="max-w-2xl mx-auto flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-500 to-purple-600 flex items-center justify-center text-xl font-black text-white shadow-md">
+          🛒
+        </div>
+        <div>
+          <h1 id="storeName" class="font-bold text-base text-white tracking-tight leading-tight">Cargando menú...</h1>
+          <p id="storeDetails" class="text-xs text-slate-400">Catálogo Digital Oficial</p>
+        </div>
+      </div>
+      <a id="btnWhatsapp" href="#" target="_blank" class="px-3 py-1.5 bg-emerald-500/20 border border-emerald-500/40 hover:bg-emerald-500/30 text-emerald-300 text-xs font-bold rounded-xl transition flex items-center gap-1.5">
+        <span>💬</span>
+        <span class="hidden sm:inline">WhatsApp</span>
+      </a>
+    </div>
+
+    <!-- Search bar -->
+    <div class="max-w-2xl mx-auto mt-3">
+      <div class="relative">
+        <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">🔍</span>
+        <input
+          id="searchInput"
+          type="text"
+          placeholder="Buscar platos o productos..."
+          class="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+        />
+      </div>
+    </div>
+
+    <!-- Category Pills -->
+    <div id="categoryPills" class="max-w-2xl mx-auto mt-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+      <button class="px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-indigo-600 text-white">
+        Todos
+      </button>
+    </div>
+  </header>
+
+  <!-- Products List -->
+  <main class="max-w-2xl mx-auto w-full p-4 flex-1">
+    <div id="productsGrid" class="space-y-3">
+      <div class="text-center py-12 text-slate-500 text-xs">
+        Cargando productos del catálogo...
+      </div>
+    </div>
+  </main>
+
+  <footer class="text-center py-6 text-xs text-slate-500 border-t border-slate-900 mt-auto">
+    Potenciado por <b class="text-indigo-400">AuraFlow POS</b> • Catálogo en Tiempo Real
+  </footer>
+
+  <script>
+    const pathParts = window.location.pathname.split("/").filter(Boolean);
+    const slug = pathParts[pathParts.length - 1] || "demo";
+    let catalogData = null;
+    let selectedCat = "all";
+    let searchQuery = "";
+
+    async function loadCatalog() {
+      try {
+        const res = await fetch(`/api/public/catalog/${slug}`);
+        if (!res.ok) throw new Error("Catálogo no encontrado");
+        catalogData = await res.json();
+        renderHeader();
+        renderCategories();
+        renderProducts();
+      } catch (err) {
+        document.getElementById("productsGrid").innerHTML = `
+          <div class="text-center py-16 text-slate-400">
+            <span class="text-4xl block mb-2">❌</span>
+            <p class="font-bold text-sm">Comercio no encontrado</p>
+            <p class="text-xs text-slate-500 mt-1">Verifica el enlace o escanea nuevamente el código QR.</p>
+          </div>
+        `;
+      }
+    }
+
+    function renderHeader() {
+      const b = catalogData.business;
+      document.getElementById("storeName").textContent = b.name;
+      document.getElementById("storeDetails").textContent = `${b.address || 'Costa Rica'} • ${b.type === 'restaurant' ? 'Menú Restaurante' : 'Catálogo Comercial'}`;
+      document.title = `${b.name} — Menú & Catálogo Digital`;
+
+      if (b.phone) {
+        const cleanPhone = b.phone.replace(/\D/g, "");
+        const waUrl = `https://wa.me/${cleanPhone}?text=Hola,%20deseo%20hacer%20un%20pedido%20de%20su%20menú`;
+        document.getElementById("btnWhatsapp").href = waUrl;
+      }
+    }
+
+    function renderCategories() {
+      const pillsContainer = document.getElementById("categoryPills");
+      pillsContainer.innerHTML = `
+        <button onclick="setCategory('all')" class="px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition ${selectedCat === 'all' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-900 border border-slate-800 text-slate-300'}">
+          Todos (${catalogData.products.length})
+        </button>
+      `;
+
+      catalogData.categories.forEach(cat => {
+        const count = catalogData.products.filter(p => p.category_id === cat.id).length;
+        if (count === 0) return;
+        const btn = document.createElement("button");
+        btn.className = `px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition ${selectedCat === cat.id.toString() ? 'bg-indigo-600 text-white shadow' : 'bg-slate-900 border border-slate-800 text-slate-300'}`;
+        btn.textContent = `${cat.name} (${count})`;
+        btn.onclick = () => setCategory(cat.id.toString());
+        pillsContainer.appendChild(btn);
+      });
+    }
+
+    function setCategory(id) {
+      selectedCat = id;
+      renderCategories();
+      renderProducts();
+    }
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      searchQuery = e.target.value.toLowerCase();
+      renderProducts();
+    });
+
+    function renderProducts() {
+      const container = document.getElementById("productsGrid");
+      const filtered = catalogData.products.filter(p => {
+        const matchCat = selectedCat === "all" || p.category_id === Number(selectedCat);
+        const matchSearch = !searchQuery || p.name.toLowerCase().includes(searchQuery) || (p.description && p.description.toLowerCase().includes(searchQuery));
+        return matchCat && matchSearch;
+      });
+
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="text-center py-12 text-slate-500 text-xs">No hay productos que coincidan con la búsqueda.</div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map(p => `
+        <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex items-center justify-between shadow-sm hover:border-slate-700 transition">
+          <div class="flex-1 pr-3">
+            <h3 class="font-bold text-sm text-white">${p.name}</h3>
+            ${p.description ? `<p class="text-xs text-slate-400 mt-0.5 line-clamp-2">${p.description}</p>` : ''}
+            <div class="mt-2 text-xs text-slate-400 flex items-center gap-2">
+              <span class="text-[10px] bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded font-mono">${p.unit === 'kg' ? 'Por Kilo' : 'Unidad'}</span>
+              <span>IVA ${p.tax_rate}% incl.</span>
+            </div>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="text-base font-black text-white font-mono">
+              ₡${p.price.toLocaleString("es-CR")}
+            </div>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    loadCatalog();
+  </script>
+</body>
+</html>

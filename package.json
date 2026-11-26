@@ -1,0 +1,16 @@
+{
+  "name": "auraflow-pos",
+  "version": "1.0.0",
+  "description": "AuraFlow Universal Adaptive POS with AI Cashier & Costa Rica Hacienda Electronic Invoicing",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4"
+  }
+}
