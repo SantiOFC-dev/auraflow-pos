@@ -1,10 +1,12 @@
+"use strict";
+
 const { GoogleGenAI, Type } = require("@google/genai");
-const { emitirDocumentoHacienda } = require("./haciendaIntegration");
+const { recalculateOrderTotals } = require("./taxCalculator");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const AI_MODEL = process.env.GEMINI_POS_MODEL || "gemini-3.1-flash-lite";
+const AI_MODEL = process.env.GEMINI_POS_MODEL || "gemini-2.5-flash";
 
-// Tools declaration for Gemini
+// Tools declaration for Gemini (FASE 3.1: checkoutOrderNow eliminado)
 const posTools = [
   {
     functionDeclarations: [
@@ -22,7 +24,7 @@ const posTools = [
                 properties: {
                   searchTerm: { type: Type.STRING, description: "Nombre, descripción o código de barras del producto a buscar" },
                   quantity: { type: Type.NUMBER, description: "Cantidad a agregar (ej: 1, 2, 0.5)" },
-                  notes: { type: Type.STRING, description: "Instrucciones especiales (ej: 'sin cebolla', 'salsa aparte', 'talla M')" }
+                  notes: { type: Type.STRING, description: "Instrucciones especiales (ej: 'sin cebolla', 'salsa aparte')" }
                 },
                 required: ["searchTerm", "quantity"]
               }
@@ -45,57 +47,44 @@ const posTools = [
       },
       {
         name: "applyOrderDiscount",
-        description: "Aplica un descuento en porcentaje o monto fijo a la orden actual.",
+        description: "Aplica un descuento en porcentaje a la orden actual.",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            percent: { type: Type.NUMBER, description: "Porcentaje de descuento (ej: 10 para 10%)" },
-            reason: { type: Type.STRING, description: "Motivo del descuento (ej: 'cliente frecuente', 'promoción')" }
+            percent: { type: Type.NUMBER, description: "Porcentaje de descuento (0 a 100)" },
+            reason: { type: Type.STRING, description: "Motivo del descuento" }
           },
           required: ["percent"]
         }
       },
       {
         name: "createNewProduct",
-        description: "Crea y registra un nuevo producto en el catálogo y opcionalmente lo añade al carrito.",
+        description: "Crea y registra un nuevo producto en el catálogo previa confirmación del cajero.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             name: { type: Type.STRING, description: "Nombre del producto nuevo" },
-            price: { type: Type.NUMBER, description: "Precio de venta" },
+            price: { type: Type.NUMBER, description: "Precio de venta en colones (debe ser mayor a 0)" },
             categoryName: { type: Type.STRING, description: "Nombre de la categoría" },
             taxRate: { type: Type.NUMBER, description: "Tasa de IVA en porcentaje (13, 4, 2, 1 o 0)" },
             unit: { type: Type.STRING, description: "Unidad (un, kg, g, serv)" },
             barcode: { type: Type.STRING, description: "Código de barras opcional" },
-            quantityToAdd: { type: Type.NUMBER, description: "Cantidad a agregar de inmediato al carrito" }
+            confirmed: { type: Type.BOOLEAN, description: "true si el usuario ya confirmó explícitamente la creación" }
           },
           required: ["name", "price"]
         }
       },
       {
         name: "setTableOrCustomer",
-        description: "Asigna una mesa (modo restaurante) o datos del cliente (nombre, cédula, email) a la orden.",
+        description: "Asigna una mesa (modo restaurante) o datos del cliente a la orden.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             tableNumber: { type: Type.NUMBER, description: "Número de mesa (para restaurantes)" },
             customerName: { type: Type.STRING, description: "Nombre del cliente" },
             customerId: { type: Type.STRING, description: "Cédula física o jurídica del cliente" },
-            customerEmail: { type: Type.STRING, description: "Correo electrónico para envío de factura" }
+            customerEmail: { type: Type.STRING, description: "Correo electrónico para facturación" }
           }
-        }
-      },
-      {
-        name: "checkoutOrderNow",
-        description: "Finaliza y cobra la venta actual emitiendo tiquete o factura electrónica.",
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            paymentMethod: { type: Type.STRING, description: "Método de pago: 'efectivo', 'tarjeta', 'sinpe'" },
-            amountPaid: { type: Type.NUMBER, description: "Monto entregado por el cliente" },
-            docType: { type: Type.STRING, description: "Tipo de comprobante: '04' (Tiquete Electrónico), '01' (Factura Electrónica), '00' (Ticket simple)" }
-          },
-          required: ["paymentMethod"]
         }
       },
       {
@@ -114,62 +103,63 @@ const posTools = [
   }
 ];
 
-// Helper to calculate order totals on the tenant's database
-function recalculateOrderTotals(orderId, serviceChargePercent = 0, db) {
-  const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId);
-  let subtotal = 0;
-  let tax = 0;
-  let discount = 0;
-
-  for (const it of items) {
-    subtotal += it.unit_price * it.quantity;
-    tax += it.tax_amount || 0;
-    discount += it.discount_amount || 0;
-  }
-
-  const order = db.prepare("SELECT discount FROM orders WHERE id = ?").get(orderId);
-  const totalDiscount = Math.max(discount, order ? (subtotal * (order.discount / 100)) : 0);
-  const taxableBase = Math.max(0, subtotal - totalDiscount);
-  const effectiveTax = (taxableBase > 0 && subtotal > 0) ? (tax * (taxableBase / subtotal)) : 0;
-  const serviceCharge = (serviceChargePercent > 0) ? (taxableBase * (serviceChargePercent / 100)) : 0;
-  const total = taxableBase + effectiveTax + serviceCharge;
-
-  db.prepare(`
-    UPDATE orders
-    SET subtotal = ?, tax = ?, service_charge = ?, total = ?, updated_at = datetime('now', 'localtime')
-    WHERE id = ?
-  `).run(subtotal, effectiveTax, serviceCharge, total, orderId);
-
-  return { subtotal, discount: totalDiscount, tax: effectiveTax, serviceCharge, total };
-}
-
-// Find best matching product in tenant database
+/**
+ * FASE 3.3: Búsqueda con scoring por palabras y desambiguación si hay múltiples coincidencias
+ */
 function findProduct(term, db) {
+  if (!term) return null;
   const clean = term.trim().toLowerCase();
-  let p = db.prepare("SELECT * FROM products WHERE barcode = ? AND active = 1").get(term);
+
+  // 1. Coincidencia exacta por código de barras
+  let p = db.prepare("SELECT * FROM products WHERE barcode = ? AND active = 1").get(term.trim());
   if (p) return p;
 
-  const candidates = db.prepare("SELECT * FROM products WHERE active = 1 AND LOWER(name) LIKE ?").all(`%${clean}%`);
-  if (candidates.length > 0) return candidates[0];
+  // 2. Coincidencia exacta por nombre
+  p = db.prepare("SELECT * FROM products WHERE LOWER(name) = ? AND active = 1").get(clean);
+  if (p) return p;
 
+  // 3. Coincidencias directas por substring
+  const candidates = db.prepare("SELECT * FROM products WHERE active = 1 AND LOWER(name) LIKE ?").all(`%${clean}%`);
+  if (candidates.length === 1) {
+    return candidates[0];
+  }
+  if (candidates.length > 1) {
+    return {
+      multipleMatches: true,
+      options: candidates.slice(0, 5).map(c => ({ id: c.id, name: c.name, price: c.price, barcode: c.barcode }))
+    };
+  }
+
+  // 4. Scoring por palabras
   const allProds = db.prepare("SELECT * FROM products WHERE active = 1").all();
   const words = clean.split(/\s+/).filter(w => w.length > 2);
-  let best = null;
-  let bestScore = 0;
+  if (words.length === 0) return null;
 
+  const scored = [];
   for (const prod of allProds) {
     const prodName = prod.name.toLowerCase();
     let score = 0;
     for (const w of words) {
-      if (prodName.includes(w)) score += 2;
+      if (prodName.includes(w)) {
+        score += (prodName === w ? 5 : 2);
+      }
     }
-    if (score > bestScore) {
-      bestScore = score;
-      best = prod;
+    if (score > 0) {
+      scored.push({ prod, score });
     }
   }
 
-  return bestScore > 0 ? best : null;
+  scored.sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) return null;
+  if (scored.length > 1 && scored[0].score === scored[1].score) {
+    return {
+      multipleMatches: true,
+      options: scored.slice(0, 5).map(s => ({ id: s.prod.id, name: s.prod.name, price: s.prod.price, barcode: s.prod.barcode }))
+    };
+  }
+
+  return scored[0].prod;
 }
 
 // Tool execution logic on tenant database
@@ -177,14 +167,25 @@ async function executeTool(name, args, { orderId, user, config, db }) {
   if (name === "addToCart") {
     const added = [];
     const notFound = [];
+    const clarificationNeeded = [];
 
     for (const it of args.items) {
-      const prod = findProduct(it.searchTerm, db);
-      if (!prod) {
+      const prodResult = findProduct(it.searchTerm, db);
+      if (!prodResult) {
         notFound.push(it.searchTerm);
         continue;
       }
 
+      // FASE 3.3: Si hay más de una coincidencia, pedir aclaración
+      if (prodResult.multipleMatches) {
+        clarificationNeeded.push({
+          term: it.searchTerm,
+          options: prodResult.options
+        });
+        continue;
+      }
+
+      const prod = prodResult;
       const qty = Number(it.quantity) || 1;
       const unitPrice = prod.price;
       const taxRate = prod.tax_rate !== undefined ? prod.tax_rate : 13;
@@ -217,19 +218,38 @@ async function executeTool(name, args, { orderId, user, config, db }) {
     const sc = config.business_type === "restaurant" ? (config.service_charge_percent || 0) : 0;
     const totals = recalculateOrderTotals(orderId, sc, db);
 
+    let msg = "";
+    if (added.length > 0) {
+      msg += `Se agregaron ${added.length} producto(s) a la orden. Total actual: ₡${totals.total.toLocaleString("es-CR")}. `;
+    }
+    if (clarificationNeeded.length > 0) {
+      msg += clarificationNeeded.map(c => `Encontré varias opciones para '${c.term}': ${c.options.map(o => o.name).join(", ")}. ¿Cuál de ellos deseas agregar?`).join(" ");
+    }
+    if (notFound.length > 0) {
+      msg += ` No encontré: ${notFound.join(", ")}.`;
+    }
+
     return {
       status: "success",
       added,
       notFound,
+      clarificationNeeded,
       totals,
-      message: `Se agregaron ${added.length} producto(s) a la orden. Total actual: ₡${totals.total.toLocaleString("es-CR")}`
+      message: msg.trim()
     };
   }
 
   if (name === "updateCartQuantity") {
-    const prod = findProduct(args.searchTerm, db);
-    if (!prod) return { status: "error", message: `No se encontró '${args.searchTerm}' en el catálogo.` };
+    const prodResult = findProduct(args.searchTerm, db);
+    if (!prodResult) return { status: "error", message: `No se encontró '${args.searchTerm}' en el catálogo.` };
+    if (prodResult.multipleMatches) {
+      return {
+        status: "clarification_needed",
+        message: `Hay varios productos similares: ${prodResult.options.map(o => o.name).join(", ")}. Por favor especifica cuál deseas modificar.`
+      };
+    }
 
+    const prod = prodResult;
     const item = db.prepare("SELECT * FROM order_items WHERE order_id = ? AND product_id = ?").get(orderId, prod.id);
     if (!item) return { status: "error", message: `'${prod.name}' no está en la orden actual.` };
 
@@ -256,8 +276,20 @@ async function executeTool(name, args, { orderId, user, config, db }) {
     };
   }
 
+  // FASE 3.2: Límites por rol en descuentos (cajero máx 10%, admin 100%)
   if (name === "applyOrderDiscount") {
     const pct = Number(args.percent) || 0;
+    if (pct < 0 || pct > 100) {
+      return { status: "error", message: "El porcentaje de descuento debe estar entre 0 y 100." };
+    }
+
+    if (user && user.role === "cashier" && pct > 10) {
+      return {
+        status: "error",
+        message: "El descuento máximo permitido para cajeros es del 10%. Solicite autorización del administrador."
+      };
+    }
+
     db.prepare("UPDATE orders SET discount = ? WHERE id = ?").run(pct, orderId);
     const sc = config.business_type === "restaurant" ? (config.service_charge_percent || 0) : 0;
     const totals = recalculateOrderTotals(orderId, sc, db);
@@ -269,7 +301,28 @@ async function executeTool(name, args, { orderId, user, config, db }) {
     };
   }
 
+  // FASE 3.6: createNewProduct valida precio > 0 y requiere confirmación visual
   if (name === "createNewProduct") {
+    const price = Number(args.price);
+    if (!price || price <= 0) {
+      return { status: "error", message: "El precio del producto debe ser mayor a 0." };
+    }
+
+    if (!args.confirmed) {
+      return {
+        status: "requires_confirmation",
+        action: "create_product",
+        productData: {
+          name: args.name,
+          price: price,
+          taxRate: args.taxRate || 13,
+          categoryName: args.categoryName || "General",
+          unit: args.unit || "un"
+        },
+        message: `¿Deseas confirmar la creación del producto '${args.name}' a ₡${price.toLocaleString("es-CR")} en el catálogo?`
+      };
+    }
+
     const barcode = args.barcode || `AUTO-${Date.now().toString().slice(-6)}`;
     const taxRate = args.taxRate !== undefined ? args.taxRate : 13;
     const unit = args.unit || "un";
@@ -281,32 +334,19 @@ async function executeTool(name, args, { orderId, user, config, db }) {
     }
 
     const ins = db.prepare(`
-      INSERT INTO products (barcode, sku, name, category_id, price, tax_rate, unit, stock, business_type)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?)
-    `).run(barcode, barcode, args.name, catId, args.price, taxRate, unit, config.business_type || "all");
+      INSERT INTO products (barcode, sku, name, category_id, price, tax_rate, unit, stock, business_type, cabys_code)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?, '2111101009900')
+    `).run(barcode, barcode, args.name, catId, price, taxRate, unit, config.business_type || "all");
 
     const newProdId = Number(ins.lastInsertRowid);
-
-    if (args.quantityToAdd && args.quantityToAdd > 0) {
-      const qty = Number(args.quantityToAdd);
-      const taxAmount = (args.price * qty * taxRate) / 100;
-      const lineTotal = (args.price * qty) + taxAmount;
-      db.prepare(`
-        INSERT INTO order_items (order_id, product_id, product_name, barcode, unit_price, quantity, tax_rate, tax_amount, total)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(orderId, newProdId, args.name, barcode, args.price, qty, taxRate, taxAmount, lineTotal);
-
-      const sc = config.business_type === "restaurant" ? (config.service_charge_percent || 0) : 0;
-      recalculateOrderTotals(orderId, sc, db);
-    }
 
     return {
       status: "success",
       productId: newProdId,
       name: args.name,
-      price: args.price,
+      price: price,
       barcode,
-      message: `Producto '${args.name}' creado con éxito a ₡${args.price} y registrado en el catálogo.`
+      message: `Producto '${args.name}' creado con éxito a ₡${price} y registrado en el catálogo.`
     };
   }
 
@@ -344,90 +384,7 @@ async function executeTool(name, args, { orderId, user, config, db }) {
 
     return {
       status: "success",
-      message: `Orden actualizada con mesa/cliente: ${args.customerName || `Mesa ${args.tableNumber}`}`
-    };
-  }
-
-  if (name === "checkoutOrderNow") {
-    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
-    const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId);
-
-    if (items.length === 0) {
-      return { status: "error", message: "La orden está vacía, no se puede cobrar." };
-    }
-
-    const payMethodMap = { efectivo: "01", tarjeta: "02", sinpe: "04" };
-    const methodCode = payMethodMap[args.paymentMethod.toLowerCase()] || "01";
-    const amountPaid = Number(args.amountPaid) || order.total;
-    const change = Math.max(0, amountPaid - order.total);
-    const docType = args.docType || "04";
-
-    const consecutiveSeq = db.prepare("SELECT COUNT(*) + 1 as c FROM sales").get().c;
-
-    const invoiceResult = await emitirDocumentoHacienda({
-      haciendaApiUrl: config.hacienda_api_url || "http://localhost:3095",
-      docType,
-      customer: {
-        name: order.customer_name,
-        id_number: order.customer_id,
-        email: order.customer_email
-      },
-      paymentMethod: methodCode,
-      items,
-      totals: {
-        subtotal: order.subtotal,
-        discount: order.discount,
-        tax: order.tax,
-        serviceCharge: order.service_charge,
-        total: order.total
-      },
-      businessConfig: config,
-      consecutiveSeq
-    });
-
-    const saleIns = db.prepare(`
-      INSERT INTO sales (order_id, shift_id, user_id, consecutive, clave, doc_type, hacienda_status,
-                         customer_name, customer_id, customer_email, payment_method, amount_paid, change_amount,
-                         subtotal, discount, tax, service_charge, total, raw_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      orderId,
-      order.shift_id,
-      user.id,
-      invoiceResult.consecutive,
-      invoiceResult.clave,
-      docType,
-      invoiceResult.status,
-      order.customer_name,
-      order.customer_id,
-      order.customer_email,
-      methodCode,
-      amountPaid,
-      change,
-      order.subtotal,
-      order.discount,
-      order.tax,
-      order.service_charge,
-      order.total,
-      JSON.stringify(invoiceResult)
-    );
-
-    db.prepare("UPDATE orders SET status = 'paid' WHERE id = ?").run(orderId);
-
-    if (order.table_id) {
-      db.prepare("UPDATE tables SET status = 'libre', current_order_id = NULL WHERE id = ?").run(order.table_id);
-    }
-
-    return {
-      status: "success",
-      saleId: Number(saleIns.lastInsertRowid),
-      consecutive: invoiceResult.consecutive,
-      clave: invoiceResult.clave,
-      total: order.total,
-      amountPaid,
-      change,
-      qrCodeDataUrl: invoiceResult.qrCodeDataUrl,
-      message: `¡Venta completada con éxito! Comprobante: ${invoiceResult.consecutive}. Cambio: ₡${change.toLocaleString("es-CR")}`
+      message: `Orden actualizada con: ${args.customerName || `Mesa ${args.tableNumber}`}`
     };
   }
 
@@ -450,7 +407,7 @@ async function executeTool(name, args, { orderId, user, config, db }) {
       const todaySales = db.prepare(`
         SELECT COUNT(*) as count, COALESCE(SUM(total), 0) as total
         FROM sales
-        WHERE DATE(created_at) = DATE('now', 'localtime')
+        WHERE DATE(created_at) = DATE('now', 'localtime') AND is_voided = 0
       `).get();
       return {
         status: "success",
@@ -470,6 +427,7 @@ async function processAiCashierPrompt({ prompt, orderId, user, config, db }) {
   const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId);
   const sampleProducts = db.prepare("SELECT id, name, price, stock, unit, barcode FROM products WHERE active = 1 LIMIT 30").all();
 
+  // FASE 3.1: Instrucción explícita de no cobrar directamente, remitir al botón COBRAR
   const systemInstruction = `
 Eres 'Aura POS AI', el copiloto inteligente de punto de venta (POS) adaptable.
 Comercio actual: ${config.business_name} (${config.business_type}).
@@ -477,9 +435,9 @@ Moneda: ${config.currency || "CRC"} (₡).
 
 Tu misión es asistir al cajero de inmediato:
 1. Si el usuario te pide agregar productos o cantidades (ej: "pon 3 cocacolas y 2 hamburguesas", "agrega 1kg de tomate"), ejecuta la herramienta addToCart con las cantidades y términos exactos.
-2. Si el usuario pide un descuento, usa applyOrderDiscount.
-3. Si el usuario menciona un producto que no existe y pide crearlo o registrarlo, usa createNewProduct.
-4. Si pide cobrar o cerrar la cuenta ("cóbralo con 10000 en efectivo" o "paga con SINPE"), usa checkoutOrderNow.
+2. Si el usuario pide un descuento, usa applyOrderDiscount (cajeros tienen máximo 10% permitido).
+3. Si el usuario menciona un producto que no existe y pide crearlo o registrarlo, usa createNewProduct con precio mayor a 0 y solicita confirmación.
+4. IMPORTANTE: Si el usuario te pide cobrar o pagar la cuenta (ej: "cóbralo", "cóbralo con 10000", "paga con sinpe"), NUNCA intentes finalizar la venta por tu cuenta. Responde indicando amablemente al cajero que use el botón azul 'COBRAR' en la interfaz de pantalla para registrar el pago de forma segura y fiscal.
 5. Si pregunta por stock o ventas, usa queryInfo.
 6. Si pide asignar mesa o cliente, usa setTableOrCustomer.
 
@@ -503,8 +461,17 @@ Muestra de catálogo: ${sampleProducts.slice(0, 10).map(p => p.name).join(", ")}
     const functionCalls = response.functionCalls || [];
 
     for (const fc of functionCalls) {
-      const toolRes = await executeTool(fc.name, fc.args, { orderId, user, config, db });
-      executionResults.push({ tool: fc.name, args: fc.args, result: toolRes });
+      try {
+        const toolRes = await executeTool(fc.name, fc.args, { orderId, user, config, db });
+        executionResults.push({ tool: fc.name, args: fc.args, result: toolRes });
+      } catch (toolError) {
+        // FASE 3.4: Si una herramienta lanza excepción, no ejecutar fallbackCommandParser; registrar error directo
+        executionResults.push({
+          tool: fc.name,
+          args: fc.args,
+          result: { status: "error", message: `Error ejecutando ${fc.name}: ${toolError.message}` }
+        });
+      }
     }
 
     const updatedOrder = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
@@ -523,6 +490,7 @@ Muestra de catálogo: ${sampleProducts.slice(0, 10).map(p => p.name).join(", ")}
     };
   } catch (error) {
     console.error("Gemini POS AI Error:", error);
+    // FASE 3.4: Si falló la llamada a Gemini, ejecutar fallback regex solo si no hubo ejecución parcial
     return fallbackCommandParser(prompt, { orderId, user, config, db });
   }
 }
@@ -530,12 +498,23 @@ Muestra de catálogo: ${sampleProducts.slice(0, 10).map(p => p.name).join(", ")}
 // Fallback regex parser if AI offline
 function fallbackCommandParser(prompt, { orderId, user, config, db }) {
   const lower = prompt.toLowerCase();
+
+  // FASE 3.1: Detección de intención de cobro en fallback
+  if (lower.includes("cobra") || lower.includes("pagar") || lower.includes("paga")) {
+    return {
+      reply: "Para procesar el pago y emitir el comprobante, por favor presiona el botón 'COBRAR' en la barra inferior del POS.",
+      order: db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId),
+      items: db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId)
+    };
+  }
+
   const match = lower.match(/(?:agrega|agregar|pon|poner|dame)\s+(\d+)?\s*(.+)/);
   if (match) {
     const qty = parseInt(match[1]) || 1;
     const term = match[2].trim();
-    const prod = findProduct(term, db);
-    if (prod) {
+    const prodResult = findProduct(term, db);
+    if (prodResult && !prodResult.multipleMatches) {
+      const prod = prodResult;
       const taxRate = prod.tax_rate !== undefined ? prod.tax_rate : 13;
       const taxAmount = (prod.price * qty * taxRate) / 100;
       const total = (prod.price * qty) + taxAmount;
@@ -556,7 +535,7 @@ function fallbackCommandParser(prompt, { orderId, user, config, db }) {
   }
 
   return {
-    reply: "Comando recibido. Puedes pedirme agregar productos con cantidad, crear productos nuevos o consultar stock.",
+    reply: "Comando recibido. Puedes pedirme agregar productos con cantidad, crear productos nuevos o consultar stock. Para pagar, usa el botón COBRAR.",
     order: db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId),
     items: db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId)
   };
