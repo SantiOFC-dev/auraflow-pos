@@ -59,13 +59,26 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Static assets
+// Verify compiled bundle exists before serving (FASE 5.1)
+const bundlePath = path.join(__dirname, "..", "public", "dist", "bundle.js");
+if (!fs.existsSync(bundlePath)) {
+  console.error("❌ ERROR: El bundle compilado (public/dist/bundle.js) no existe. El servidor no puede arrancar sin un build exitoso. Ejecuta 'npm run build'.");
+  process.exit(1);
+}
+
+// Static assets (FASE 5.3: Cache headers)
 app.use(
   express.static(path.join(__dirname, "..", "public"), {
-    setHeaders: (res, _filePath) => {
-      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-      res.setHeader("Pragma", "no-cache");
-      res.setHeader("Expires", "0");
+    setHeaders: (res, filePath) => {
+      if (filePath.includes(path.sep + "dist" + path.sep) || filePath.endsWith("dist/bundle.js") || filePath.endsWith("bundle.js")) {
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      } else if (filePath.endsWith(".html") || filePath.endsWith("sw.js")) {
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Expires", "0");
+      } else {
+        res.setHeader("Cache-Control", "public, max-age=3600");
+      }
     }
   })
 );
