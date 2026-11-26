@@ -2,16 +2,29 @@ const { useState, useEffect, useRef, useMemo } = React;
 
 // Transparent Fetch interceptor for Multi-Tenant Auth
 const originalFetch = window.fetch;
-window.fetch = function(url, options = {}) {
+window.fetch = async function(url, options = {}) {
   const token = localStorage.getItem("auraflow_pos_token");
+  options = options || {};
   if (token && typeof url === "string" && url.startsWith("/api/")) {
-    options = options || {};
     options.headers = {
       ...options.headers,
       "Authorization": `Bearer ${token}`
     };
   }
-  return originalFetch(url, options);
+  const response = await originalFetch(url, options);
+  if (
+    response.status === 401 &&
+    typeof url === "string" &&
+    !url.startsWith("/api/auth/login") &&
+    !url.startsWith("/api/auth/register") &&
+    !url.startsWith("/api/auth/demo")
+  ) {
+    localStorage.removeItem("auraflow_pos_token");
+    if (window.__posHandleLogout) {
+      window.__posHandleLogout();
+    }
+  }
+  return response;
 };
 
 // Simple Web Audio Sound Effects (Zero external file dependencies)
@@ -89,6 +102,9 @@ function App() {
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [receiptSaleId, setReceiptSaleId] = useState(null);
   const [receiptHtmlUrl, setReceiptHtmlUrl] = useState("");
+  const [receiptHtmlContent, setReceiptHtmlContent] = useState("");
+  const [receiptBlobUrl, setReceiptBlobUrl] = useState("");
+  const [selectedPinUsername, setSelectedPinUsername] = useState("admin");
   const [showProductModal, setShowProductModal] = useState(false);
   const [weightModalProduct, setWeightModalProduct] = useState(null);
   const [weightInput, setWeightInput] = useState("1.00");
@@ -142,6 +158,15 @@ function App() {
           await loadProducts(data.tenant.business_type);
           await loadTables();
           await checkHacienda();
+          if (data.user?.role === "admin") {
+            try {
+              const uRes = await fetch("/api/users");
+              if (uRes.ok) {
+                const uData = await uRes.json();
+                setUsers(uData.users || []);
+              }
+            } catch (e) {}
+          }
         } else {
           localStorage.removeItem("auraflow_pos_token");
           setIsAuthenticated(false);
@@ -245,7 +270,9 @@ function App() {
           business_name: fd.get("business_name"),
           business_type: fd.get("business_type"),
           email: fd.get("email"),
-          password: fd.get("password")
+          password: fd.get("password"),
+          admin_name: fd.get("admin_name") || "Administrador Principal",
+          admin_pin: fd.get("admin_pin")
         })
       });
       const data = await res.json();
@@ -275,10 +302,8 @@ function App() {
     setAuthError("");
     setAuthLoading(true);
     try {
-      const res = await fetch("/api/auth/login-tenant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "demo@auraflowtech.lat", password: "demo1234" })
+      const res = await fetch("/api/auth/demo", {
+        method: "POST"
       });
       const data = await res.json();
       if (data.ok) {
@@ -292,9 +317,13 @@ function App() {
         await loadProducts(data.tenant.business_type);
         await loadTables();
         await checkHacienda();
+      } else {
+        setAuthError(data.error || "No se pudo iniciar el modo demo");
+        playSound("error");
       }
     } catch (e) {
       console.error(e);
+      setAuthError("Error de conexión al servidor");
     } finally {
       setAuthLoading(false);
     }
@@ -315,6 +344,11 @@ function App() {
     setConfig(null);
     setCartItems([]);
   };
+
+  useEffect(() => {
+    window.__posHandleLogout = handleLogoutTenant;
+    return () => { window.__posHandleLogout = null; };
+  }, []);
 
   const loadShift = async () => {
     try {
@@ -652,6 +686,41 @@ function App() {
     setShowCheckoutModal(true);
   };
 
+  const loadReceipt = async (saleId) => {
+    try {
+      const res = await fetch(`/api/sales/${saleId}/receipt-html`);
+      if (!res.ok) throw new Error("No se pudo obtener el comprobante");
+      const html = await res.text();
+      setReceiptHtmlContent(html);
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      setReceiptBlobUrl(url);
+      setReceiptSaleId(saleId);
+      setShowReceiptModal(true);
+    } catch (err) {
+      console.error(err);
+      alert("Error al cargar el recibo");
+    }
+  };
+
+  const handleDownloadCsv = async () => {
+    try {
+      const res = await fetch("/api/reports/sales-csv");
+      if (!res.ok) throw new Error("No se pudo descargar el reporte");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `Reporte_Ventas_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      alert("Error al exportar CSV: " + err.message);
+    }
+  };
+
   // Execute Checkout
   const handleConfirmCheckout = async () => {
     setCheckoutLoading(true);
@@ -672,9 +741,7 @@ function App() {
       if (data.ok) {
         playSound("success");
         setShowCheckoutModal(false);
-        setReceiptSaleId(data.sale.id);
-        setReceiptHtmlUrl(`/api/sales/${data.sale.id}/receipt-html`);
-        setShowReceiptModal(true);
+        await loadReceipt(data.sale.id);
 
         // Reset order
         loadCurrentOrder();
@@ -693,10 +760,11 @@ function App() {
   // Quick PIN Switch
   const handlePinSwitch = async (pin) => {
     try {
+      const targetUser = selectedPinUsername || user?.username || "admin";
       const res = await fetch("/api/auth/pin-switch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pin })
+        body: JSON.stringify({ pin, username: targetUser })
       });
       const data = await res.json();
       if (data.ok) {
@@ -932,9 +1000,21 @@ function App() {
                     required
                     type="password"
                     name="password"
-                    placeholder="••••••••"
+                    placeholder="•••••••• (mín. 8 caracteres)"
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
                   />
+                </div>
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">PIN del Administrador (4 a 6 dígitos, no 1234):</label>
+                  <input
+                    required
+                    type="password"
+                    name="admin_pin"
+                    maxLength="6"
+                    placeholder="Ej: 8520"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono tracking-widest"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">Se asignarán PINs seguros a cajero1 y mesero1 para configurar después.</p>
                 </div>
 
                 <button
@@ -1883,15 +1963,14 @@ function App() {
                 <p className="text-xs text-slate-400">Comprobantes emitidos (Tiquete y Factura Electrónica Hacienda)</p>
               </div>
               <div className="flex items-center gap-2">
-                <a
-                  href="/api/reports/sales-csv"
-                  download
-                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-xs font-bold rounded-lg text-white flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition"
-                  title="Descargar reporte oficial de ventas para contabilidad y declaración D-104"
+                <button
+                  onClick={handleDownloadCsv}
+                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-xs font-bold rounded-lg text-white flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition cursor-pointer"
+                  title="Descargar reporte oficial de ventas (CSV autenticado)"
                 >
                   <span>📊</span>
-                  <span>Exportar Excel (D-104)</span>
-                </a>
+                  <span>Exportar ventas (CSV)</span>
+                </button>
                 <button
                   onClick={loadSalesHistory}
                   className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-semibold rounded-lg text-slate-200 flex items-center gap-1"
@@ -1976,11 +2055,7 @@ function App() {
                         </td>
                         <td className="p-3 text-right">
                           <button
-                            onClick={() => {
-                              setReceiptSaleId(s.id);
-                              setReceiptHtmlUrl(`/api/sales/${s.id}/receipt-html`);
-                              setShowReceiptModal(true);
-                            }}
+                            onClick={() => loadReceipt(s.id)}
                             className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-medium text-xs shadow"
                           >
                             🖨️ Ver Ticket
@@ -2090,33 +2165,35 @@ function App() {
                 </form>
               </div>
 
-              {/* Reset Demo Data Card */}
-              <div className="bg-slate-900 border border-rose-900/40 rounded-2xl p-6 shadow-xl">
-                <h3 className="text-sm font-bold text-rose-300 mb-2 flex items-center gap-2">
-                  <span>🧹</span>
-                  <span>Puesta a Punto: Reiniciar Datos de Prueba</span>
-                </h3>
-                <p className="text-xs text-slate-400 mb-4">
-                  Si deseas empezar a vender a clientes reales con la caja y ventas en cero, haz clic aquí. Se conservará todo tu catálogo de productos pero se limpiarán las órdenes y ventas de prueba.
-                </p>
-                <button
-                  onClick={() => {
-                    if (confirm("¿Estás seguro de que deseas limpiar las ventas y órdenes de prueba? La caja quedará en cero lista para tu primer cliente real.")) {
-                      fetch("/api/sales/reset-demo", { method: "POST" })
-                        .then(r => r.json())
-                        .then(d => {
-                          alert(d.message);
-                          loadCurrentOrder();
-                          loadSalesHistory();
-                          loadShift();
-                        });
-                    }
-                  }}
-                  className="px-4 py-2 bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/30 text-rose-300 font-bold text-xs rounded-xl transition"
-                >
-                  Reiniciar Ventas de Prueba y Poner Caja a Cero
-                </button>
-              </div>
+              {/* Reset Demo Data Card (FASE 1.7: solo en tenant demo y rol admin) */}
+              {tenant?.slug === 'demo' && user?.role === 'admin' && (
+                <div className="bg-slate-900 border border-rose-900/40 rounded-2xl p-6 shadow-xl">
+                  <h3 className="text-sm font-bold text-rose-300 mb-2 flex items-center gap-2">
+                    <span>🧹</span>
+                    <span>Puesta a Punto: Reiniciar Datos de Prueba</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mb-4">
+                    Si deseas empezar a vender con la caja y ventas en cero, haz clic aquí. Se conservará todo tu catálogo de productos pero se limpiarán las órdenes y ventas de prueba.
+                  </p>
+                  <button
+                    onClick={() => {
+                      if (confirm("¿Estás seguro de que deseas limpiar las ventas y órdenes de prueba del comercio demo?")) {
+                        fetch("/api/sales/reset-demo", { method: "POST" })
+                          .then(r => r.json())
+                          .then(d => {
+                            alert(d.message || d.error);
+                            loadCurrentOrder();
+                            loadSalesHistory();
+                            loadShift();
+                          });
+                      }
+                    }}
+                    className="px-4 py-2 bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/30 text-rose-300 font-bold text-xs rounded-xl transition"
+                  >
+                    Reiniciar Ventas de Prueba y Poner Caja a Cero
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2313,7 +2390,7 @@ function App() {
               <button onClick={() => setShowReceiptModal(false)} className="text-slate-500 hover:text-black font-bold">✕</button>
             </div>
             <div className="flex-1 h-[450px] p-2 bg-white">
-              <iframe src={receiptHtmlUrl} className="w-full h-full border-0"></iframe>
+              <iframe srcDoc={receiptHtmlContent} className="w-full h-full border-0"></iframe>
             </div>
             <div className="p-3 bg-slate-100 border-t border-slate-200 flex items-center justify-end gap-2">
               <button
@@ -2323,7 +2400,11 @@ function App() {
                 Cerrar
               </button>
               <button
-                onClick={() => window.open(receiptHtmlUrl, '_blank')}
+                onClick={() => {
+                  if (receiptBlobUrl) {
+                    window.open(receiptBlobUrl, '_blank');
+                  }
+                }}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg shadow"
               >
                 🖨️ Abrir / Imprimir
@@ -2405,25 +2486,34 @@ function App() {
               <button onClick={() => setShowPinModal(false)} className="text-slate-400 hover:text-white">✕</button>
             </div>
 
-            <p className="text-xs text-slate-400 mb-4">
-              Ingresa tu PIN de 4 dígitos para identificarte en el punto de venta:
+            <p className="text-xs text-slate-400 mb-3">
+              Selecciona el usuario e ingresa el PIN para identificarte en caja:
             </p>
 
             <div className="grid grid-cols-3 gap-2 mb-4">
-              {users.map(u => (
-                <div key={u.id} className="p-2 bg-slate-950 border border-slate-800 rounded-lg text-center">
-                  <div className="font-bold text-xs text-white truncate">{u.name.split(' ')[0]}</div>
-                  <div className="text-[10px] text-slate-500 uppercase">{u.role}</div>
-                  <div className="text-[10px] text-indigo-400 font-mono mt-0.5">
-                    {u.username === 'admin' ? 'PIN: 1234' : u.username === 'cajero1' ? 'PIN: 1111' : 'PIN: 2222'}
-                  </div>
+              {(users.length > 0 ? users : [
+                { id: 1, username: 'admin', name: 'Admin', role: 'admin' },
+                { id: 2, username: 'cajero1', name: 'Cajero 1', role: 'cashier' },
+                { id: 3, username: 'mesero1', name: 'Mesero 1', role: 'waiter' }
+              ]).map(u => (
+                <div
+                  key={u.id}
+                  onClick={() => setSelectedPinUsername(u.username)}
+                  className={`p-2 rounded-xl text-center cursor-pointer transition border ${selectedPinUsername === u.username ? 'bg-indigo-600/30 border-indigo-500 text-white' : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'}`}
+                >
+                  <div className="font-bold text-xs truncate">{u.name.split(' ')[0]}</div>
+                  <div className="text-[10px] uppercase opacity-75">{u.role}</div>
                 </div>
               ))}
             </div>
 
+            <div className="text-xs text-indigo-300 text-center mb-2 font-semibold">
+              Cambiando a: <span className="font-bold">{selectedPinUsername}</span>
+            </div>
+
             <input
               type="password"
-              maxLength="4"
+              maxLength="6"
               autoFocus
               placeholder="••••"
               onKeyDown={(e) => {

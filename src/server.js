@@ -1,8 +1,23 @@
+"use strict";
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
 const fs = require("fs");
-const { masterDb, initMasterDb, getTenantDb, registerTenant, loginTenant, hashPassword } = require("./tenantManager");
+const {
+  masterDb,
+  initMasterDb,
+  getTenantDb,
+  registerTenant,
+  loginTenant,
+  createDemoSession,
+  hashPassword
+} = require("./tenantManager");
+const {
+  RateLimiter,
+  escapeHtml,
+  verifySecret,
+  hashSecretSync
+} = require("./security");
 const { processAiCashierPrompt, recalculateOrderTotals, findProduct } = require("./gemini");
 const { emitirDocumentoHacienda } = require("./haciendaIntegration");
 
@@ -11,41 +26,94 @@ initMasterDb();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3030);
+const HACIENDA_API_URL = process.env.HACIENDA_API_URL || "http://localhost:3095";
+const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 
-app.use(cors());
-app.use(express.json({ limit: "10mb" }));
-app.use(express.static(path.join(__dirname, "..", "public"), {
-  setHeaders: (res, filePath) => {
-    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    res.setHeader("Pragma", "no-cache");
-    res.setHeader("Expires", "0");
+// CORS configurable
+app.use(
+  cors({
+    origin: CORS_ORIGIN === "*" ? true : CORS_ORIGIN.split(",").map(s => s.trim()),
+    credentials: true
+  })
+);
+
+// Payload limit 200kb (FASE 1.11)
+app.use(express.json({ limit: "200kb" }));
+
+// Security headers (Helmet-equivalente manual: FASE 1.11)
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+
+// Static assets
+app.use(
+  express.static(path.join(__dirname, "..", "public"), {
+    setHeaders: (res, _filePath) => {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+    }
+  })
+);
+
+// Rate Limiters en memoria (FASE 1.5)
+const loginLimiter = new RateLimiter({ windowMs: 5 * 60 * 1000, max: 5 });
+const registerLimiter = new RateLimiter({ windowMs: 5 * 60 * 1000, max: 5 });
+const pinSwitchLimiter = new RateLimiter({ windowMs: 5 * 60 * 1000, max: 5 });
+
+function getClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (forwarded) {
+    return String(forwarded).split(",")[0].trim();
   }
-}));
+  return req.socket?.remoteAddress || "127.0.0.1";
+}
 
 // Public routes for digital menu / catalog
 app.get(["/catalog/:slug", "/menu/:slug"], (_req, res) => {
   res.sendFile(path.join(__dirname, "..", "public", "catalog.html"));
 });
 
-// Multi-Tenant Session Resolution Middleware
-function resolveTenant(req, _res, next) {
+// Multi-Tenant Session Resolution Middleware (FASE 1.1 y 1.3)
+function resolveTenant(req, res, next) {
   const authHeader = req.headers.authorization;
-  const token = authHeader?.replace("Bearer ", "");
+  const token = authHeader?.replace(/^Bearer\s+/i, "");
 
   if (token) {
     const session = masterDb.prepare("SELECT * FROM sessions WHERE token = ?").get(token);
     if (session) {
+      // Verificar expiración de sesión (12 horas)
+      const nowIso = new Date().toISOString();
+      if (session.expires_at && session.expires_at < nowIso) {
+        masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+        req.tenant = null;
+        req.user = null;
+        req.db = null;
+        return next();
+      }
+
       const tenant = masterDb.prepare("SELECT * FROM tenants WHERE id = ? AND status = 'active'").get(session.tenant_id);
       if (tenant) {
+        // Actualizar last_seen
+        masterDb.prepare("UPDATE sessions SET last_seen = ? WHERE token = ?").run(nowIso, token);
+
         req.tenant = tenant;
-        req.user = { id: session.user_id, username: "admin", name: session.user_name, role: session.user_role };
+        req.user = {
+          id: session.user_id,
+          username: session.user_name,
+          name: session.user_name,
+          role: session.user_role
+        };
         req.db = getTenantDb(tenant.id);
         return next();
       }
     }
   }
 
-  // Unauthenticated visitor
+  // Sin fallback silencioso al tenant demo
   req.tenant = null;
   req.user = null;
   req.db = null;
@@ -54,31 +122,67 @@ function resolveTenant(req, _res, next) {
 
 app.use(resolveTenant);
 
-// Middleware to enforce authentication on all private API endpoints
+// Middleware to enforce authentication on all private API endpoints (FASE 1.1)
 app.use((req, res, next) => {
   if (
     req.path.startsWith("/api/public/") ||
-    req.path.startsWith("/api/auth/login") ||
-    req.path.startsWith("/api/auth/register") ||
-    req.path === "/api/hacienda/status" ||
+    req.path === "/api/auth/register" ||
+    req.path === "/api/auth/login-tenant" ||
+    req.path === "/api/auth/demo" ||
     !req.path.startsWith("/api/")
   ) {
     return next();
   }
-  if (!req.tenant || !req.db) {
+
+  if (!req.tenant || !req.db || !req.user) {
     return res.status(401).json({ error: "Sesión requerida. Por favor inicia sesión." });
   }
+
+  // FASE 1.2: Los POST/PUT/DELETE de un viewer devuelven 403
+  if (req.user.role === "viewer" && ["POST", "PUT", "DELETE", "PATCH"].includes(req.method)) {
+    return res.status(403).json({ error: "Modo demo de solo lectura. Acción no permitida para observadores." });
+  }
+
   next();
 });
 
+// Role enforcement middleware (FASE 1.6)
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user || !req.tenant) {
+      return res.status(401).json({ error: "Sesión requerida" });
+    }
+    if (req.user.role === "viewer") {
+      return res.status(403).json({ error: "Modo demo de solo lectura" });
+    }
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        error: `Acceso denegado. Se requiere uno de los siguientes roles: ${allowedRoles.join(", ")}`
+      });
+    }
+    next();
+  };
+}
+
 function getTenantConfig(db) {
-  return db.prepare("SELECT * FROM business_config WHERE id = 1").get();
+  const cfg = db.prepare("SELECT * FROM business_config WHERE id = 1").get();
+  if (cfg) {
+    // SSRF: siempre usar HACIENDA_API_URL desde el entorno (FASE 1.8)
+    cfg.hacienda_api_url = HACIENDA_API_URL;
+  }
+  return cfg;
 }
 
 // ----------------------------------------------------
 // MULTI-TENANT AUTH & REGISTRATION ENDPOINTS
 // ----------------------------------------------------
 app.post("/api/auth/register", (req, res) => {
+  const ip = getClientIp(req);
+  const rate = registerLimiter.check(ip);
+  if (rate.blocked) {
+    return res.status(429).json({ error: `Demasiados intentos. Intenta de nuevo en ${rate.retryAfterSec} segundos.` });
+  }
+
   try {
     const { business_name, business_type = "supermarket", email, password, admin_name, admin_pin } = req.body;
     const result = registerTenant({
@@ -89,25 +193,47 @@ app.post("/api/auth/register", (req, res) => {
       admin_name,
       admin_pin
     });
+    registerLimiter.reset(ip);
     res.json({ ok: true, ...result });
   } catch (err) {
+    registerLimiter.hit(ip);
     res.status(400).json({ error: err.message });
   }
 });
 
-app.post("/api/auth/login-tenant", (req, res) => {
+app.post("/api/auth/login-tenant", async (req, res) => {
+  const ip = getClientIp(req);
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: "Correo y contraseña requeridos" });
+
+  const rateKey = `${ip}:${String(email).trim().toLowerCase()}`;
+  const rate = loginLimiter.check(rateKey);
+  if (rate.blocked) {
+    return res.status(429).json({ error: `Demasiados intentos de inicio de sesión. Reintenta en ${rate.retryAfterSec} segundos.` });
+  }
+
   try {
-    const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: "Correo y contraseña requeridos" });
-    const result = loginTenant({ email, password });
+    const result = await loginTenant({ email, password });
+    loginLimiter.reset(rateKey);
     res.json({ ok: true, ...result });
   } catch (err) {
+    loginLimiter.hit(rateKey);
     res.status(401).json({ error: err.message });
   }
 });
 
+// FASE 1.2: POST /api/auth/demo
+app.post("/api/auth/demo", (_req, res) => {
+  try {
+    const result = createDemoSession();
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post("/api/auth/logout", (req, res) => {
-  const token = req.headers.authorization?.replace("Bearer ", "");
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
   if (token) {
     masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
   }
@@ -129,31 +255,67 @@ app.get("/api/auth/tenant-info", (req, res) => {
   });
 });
 
-// Quick PIN Switch inside the tenant
-app.post("/api/auth/pin-switch", (req, res) => {
-  const { pin } = req.body;
+// FASE 1.5: Quick PIN Switch inside the tenant con user_id/username y rate limit
+app.post("/api/auth/pin-switch", async (req, res) => {
+  const { pin, username, user_id } = req.body;
   if (!pin) return res.status(400).json({ error: "PIN requerido" });
+  if (!username && (user_id === undefined || user_id === null)) {
+    return res.status(400).json({ error: "Debe especificar el usuario o user_id para cambiar de PIN" });
+  }
 
-  const hashed = hashPassword(pin);
-  const user = req.db.prepare("SELECT id, username, name, role FROM users WHERE pin_hash = ? AND active = 1").get(hashed);
-  if (!user) return res.status(401).json({ error: "PIN incorrecto para este comercio" });
+  const ip = getClientIp(req);
+  const identifier = username ? String(username).toLowerCase() : String(user_id);
+  const rateKey = `${ip}:${identifier}`;
+  const rate = pinSwitchLimiter.check(rateKey);
+  if (rate.blocked) {
+    return res.status(429).json({ error: `Demasiados intentos fallidos de PIN. Bloqueado temporalmente (${rate.retryAfterSec}s).` });
+  }
+
+  let user = null;
+  if (user_id !== undefined && user_id !== null) {
+    user = req.db.prepare("SELECT id, username, name, role, pin_hash, active FROM users WHERE id = ? AND active = 1").get(user_id);
+  } else {
+    user = req.db.prepare("SELECT id, username, name, role, pin_hash, active FROM users WHERE LOWER(username) = ? AND active = 1").get(identifier);
+  }
+
+  if (!user) {
+    pinSwitchLimiter.hit(rateKey);
+    return res.status(401).json({ error: "Usuario no encontrado en este comercio" });
+  }
+
+  const verified = await verifySecret(pin, user.pin_hash);
+  if (!verified.ok) {
+    pinSwitchLimiter.hit(rateKey);
+    return res.status(401).json({ error: "PIN incorrecto para este usuario" });
+  }
+
+  // Éxito: resetear rate limit
+  pinSwitchLimiter.reset(rateKey);
+
+  // Migración transparente si el hash era antiguo
+  if (verified.needsRehash) {
+    const newHash = hashSecretSync(pin);
+    req.db.prepare("UPDATE users SET pin_hash = ? WHERE id = ?").run(newHash, user.id);
+  }
 
   // Update session record
-  const token = req.headers.authorization?.replace("Bearer ", "");
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
   if (token) {
-    masterDb.prepare("UPDATE sessions SET user_id = ?, user_name = ?, user_role = ? WHERE token = ?").run(
-      user.id, user.name, user.role, token
+    masterDb.prepare("UPDATE sessions SET user_id = ?, user_name = ?, user_role = ?, last_seen = ? WHERE token = ?").run(
+      user.id, user.name, user.role, new Date().toISOString(), token
     );
   }
 
-  res.json({ ok: true, user });
+  const safeUser = { id: user.id, username: user.username, name: user.name, role: user.role };
+  req.user = safeUser;
+  res.json({ ok: true, user: safeUser });
 });
 
 app.get("/api/auth/me", (req, res) => {
   res.json({ user: req.user, tenant: req.tenant });
 });
 
-app.get("/api/users", (req, res) => {
+app.get("/api/users", requireRole("admin"), (req, res) => {
   const users = req.db.prepare("SELECT id, username, name, role, active, created_at FROM users").all();
   res.json({ users });
 });
@@ -166,7 +328,8 @@ app.get("/api/config", (req, res) => {
   res.json({ config: cfg });
 });
 
-app.post("/api/config", (req, res) => {
+app.post("/api/config", requireRole("admin"), (req, res) => {
+  // FASE 1.8 (SSRF): NO se acepta hacienda_api_url desde el body
   const {
     business_type,
     business_name,
@@ -181,8 +344,7 @@ app.post("/api/config", (req, res) => {
     scanner_beep,
     receipt_header,
     receipt_footer,
-    hacienda_enabled,
-    hacienda_api_url
+    hacienda_enabled
   } = req.body;
 
   req.db.prepare(`
@@ -201,19 +363,18 @@ app.post("/api/config", (req, res) => {
         receipt_header = COALESCE(?, receipt_header),
         receipt_footer = COALESCE(?, receipt_footer),
         hacienda_enabled = COALESCE(?, hacienda_enabled),
-        hacienda_api_url = COALESCE(?, hacienda_api_url),
         updated_at = datetime('now', 'localtime')
     WHERE id = 1
   `).run(
-    business_type, business_name, commercial_name, id_number, phone, email, address,
-    currency, tax_rate_default, service_charge_percent, scanner_beep,
-    receipt_header, receipt_footer, hacienda_enabled, hacienda_api_url
+    business_type ?? null, business_name ?? null, commercial_name ?? null, id_number ?? null, phone ?? null, email ?? null, address ?? null,
+    currency ?? null, tax_rate_default ?? null, service_charge_percent ?? null, scanner_beep ?? null,
+    receipt_header ?? null, receipt_footer ?? null, hacienda_enabled ?? null
   );
 
   // Sync business_name with master DB
   if (business_name && req.tenant) {
     masterDb.prepare("UPDATE tenants SET business_name = ?, business_type = COALESCE(?, business_type) WHERE id = ?").run(
-      business_name, business_type, req.tenant.id
+      business_name, business_type ?? null, req.tenant.id
     );
   }
 
@@ -228,7 +389,7 @@ app.get("/api/shifts/current", (req, res) => {
   res.json({ shift: shift || null });
 });
 
-app.post("/api/shifts/open", (req, res) => {
+app.post("/api/shifts/open", requireRole("admin", "cashier"), (req, res) => {
   const { initial_cash = 0, notes = "" } = req.body;
   const current = req.db.prepare("SELECT id FROM cash_shifts WHERE status = 'abierta' LIMIT 1").get();
   if (current) return res.status(400).json({ error: "Ya existe un turno de caja abierto en este comercio." });
@@ -242,10 +403,15 @@ app.post("/api/shifts/open", (req, res) => {
   res.json({ ok: true, shift });
 });
 
-app.post("/api/shifts/close", (req, res) => {
+app.post("/api/shifts/close", requireRole("admin", "cashier"), (req, res) => {
   const { actual_cash = 0, notes = "" } = req.body;
   const shift = req.db.prepare("SELECT * FROM cash_shifts WHERE status = 'abierta' ORDER BY id DESC LIMIT 1").get();
   if (!shift) return res.status(400).json({ error: "No hay turno de caja abierto para cerrar." });
+
+  // Si es cajero, solo puede cerrar su propio turno o admin
+  if (req.user.role === "cashier" && shift.user_id !== req.user.id) {
+    return res.status(403).json({ error: "No tienes permiso para cerrar el turno de otro cajero." });
+  }
 
   const cashSales = req.db.prepare(`
     SELECT COALESCE(SUM(total), 0) as total_cash
@@ -305,16 +471,16 @@ app.get("/api/products", (req, res) => {
   res.json({ products });
 });
 
-app.post("/api/products", (req, res) => {
-  const { barcode, sku, name, description, category_id, price, cost = 0, tax_rate = 13, unit = "un", stock = 100, business_type = "all", image_url = "" } = req.body;
+app.post("/api/products", requireRole("admin"), (req, res) => {
+  const { barcode, sku, name, description, category_id, price, cost = 0, tax_rate = 13, unit = "un", stock = 100, business_type = "all", image_url = "", cabys_code = null } = req.body;
   if (!name || price === undefined) return res.status(400).json({ error: "Nombre y precio son requeridos" });
 
   const finalBarcode = barcode || `PRD-${Date.now().toString().slice(-6)}`;
   try {
     const ins = req.db.prepare(`
-      INSERT INTO products (barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(finalBarcode, sku || finalBarcode, name, description || "", category_id || null, price, cost, tax_rate, unit, stock, business_type, image_url);
+      INSERT INTO products (barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url, cabys_code)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(finalBarcode, sku || finalBarcode, name, description || "", category_id || null, price, cost, tax_rate, unit, stock, business_type, image_url, cabys_code || null);
 
     const product = req.db.prepare("SELECT * FROM products WHERE id = ?").get(ins.lastInsertRowid);
     res.json({ ok: true, product });
@@ -323,9 +489,9 @@ app.post("/api/products", (req, res) => {
   }
 });
 
-app.put("/api/products/:id", (req, res) => {
+app.put("/api/products/:id", requireRole("admin"), (req, res) => {
   const id = req.params.id;
-  const { barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url } = req.body;
+  const { barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url, cabys_code } = req.body;
 
   req.db.prepare(`
     UPDATE products
@@ -340,15 +506,20 @@ app.put("/api/products/:id", (req, res) => {
         unit = COALESCE(?, unit),
         stock = COALESCE(?, stock),
         business_type = COALESCE(?, business_type),
-        image_url = COALESCE(?, image_url)
+        image_url = COALESCE(?, image_url),
+        cabys_code = COALESCE(?, cabys_code)
     WHERE id = ?
-  `).run(barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url, id);
+  `).run(
+    barcode ?? null, sku ?? null, name ?? null, description ?? null, category_id ?? null,
+    price ?? null, cost ?? null, tax_rate ?? null, unit ?? null, stock ?? null,
+    business_type ?? null, image_url ?? null, cabys_code ?? null, id
+  );
 
   const product = req.db.prepare("SELECT * FROM products WHERE id = ?").get(id);
   res.json({ ok: true, product });
 });
 
-app.delete("/api/products/:id", (req, res) => {
+app.delete("/api/products/:id", requireRole("admin"), (req, res) => {
   req.db.prepare("UPDATE products SET active = 0 WHERE id = ?").run(req.params.id);
   res.json({ ok: true });
 });
@@ -401,7 +572,7 @@ app.get("/api/orders/current", (req, res) => {
   res.json({ order, items });
 });
 
-app.post("/api/orders/items", (req, res) => {
+app.post("/api/orders/items", requireRole("admin", "cashier", "waiter"), (req, res) => {
   const { order_id, product_id, barcode, quantity = 1, notes = "" } = req.body;
   const config = getTenantConfig(req.db);
 
@@ -453,7 +624,7 @@ app.post("/api/orders/items", (req, res) => {
   res.json({ ok: true, order: updatedOrder, items: updatedItems });
 });
 
-app.put("/api/orders/items/:itemId", (req, res) => {
+app.put("/api/orders/items/:itemId", requireRole("admin", "cashier", "waiter"), (req, res) => {
   const itemId = req.params.itemId;
   const { quantity, notes } = req.body;
   const config = getTenantConfig(req.db);
@@ -483,7 +654,7 @@ app.put("/api/orders/items/:itemId", (req, res) => {
   res.json({ ok: true, order: updatedOrder, items: updatedItems });
 });
 
-app.delete("/api/orders/items/:itemId", (req, res) => {
+app.delete("/api/orders/items/:itemId", requireRole("admin", "cashier", "waiter"), (req, res) => {
   const itemId = req.params.itemId;
   const config = getTenantConfig(req.db);
   const item = req.db.prepare("SELECT * FROM order_items WHERE id = ?").get(itemId);
@@ -500,10 +671,22 @@ app.delete("/api/orders/items/:itemId", (req, res) => {
   res.json({ ok: true, order: updatedOrder, items: updatedItems });
 });
 
-app.post("/api/orders/discount", (req, res) => {
+app.post("/api/orders/discount", requireRole("admin", "cashier"), (req, res) => {
   const { order_id, percent = 0 } = req.body;
   const config = getTenantConfig(req.db);
-  req.db.prepare("UPDATE orders SET discount = ? WHERE id = ?").run(Number(percent), order_id);
+  const p = Number(percent);
+
+  // Validación de porcentaje 0 a 100
+  if (isNaN(p) || p < 0 || p > 100) {
+    return res.status(400).json({ error: "El porcentaje de descuento debe estar entre 0 y 100" });
+  }
+
+  // Límite por rol: cajero máx 10%, admin 100%
+  if (req.user.role === "cashier" && p > 10) {
+    return res.status(403).json({ error: "El descuento máximo permitido para cajeros es del 10%. Solicite autorización del administrador." });
+  }
+
+  req.db.prepare("UPDATE orders SET discount = ? WHERE id = ?").run(p, order_id);
 
   const sc = config.business_type === "restaurant" ? (config.service_charge_percent || 0) : 0;
   recalculateOrderTotals(order_id, sc, req.db);
@@ -512,7 +695,7 @@ app.post("/api/orders/discount", (req, res) => {
   res.json({ ok: true, order: updatedOrder });
 });
 
-app.post("/api/orders/customer", (req, res) => {
+app.post("/api/orders/customer", requireRole("admin", "cashier", "waiter"), (req, res) => {
   const { order_id, customer_name, customer_id, customer_id_type = "01", customer_email } = req.body;
   req.db.prepare(`
     UPDATE orders
@@ -524,7 +707,7 @@ app.post("/api/orders/customer", (req, res) => {
   res.json({ ok: true, order: updatedOrder });
 });
 
-app.post("/api/orders/clear", (req, res) => {
+app.post("/api/orders/clear", requireRole("admin", "cashier", "waiter"), (req, res) => {
   const { order_id } = req.body;
   req.db.prepare("DELETE FROM order_items WHERE order_id = ?").run(order_id);
   req.db.prepare("UPDATE orders SET subtotal = 0, discount = 0, tax = 0, service_charge = 0, total = 0 WHERE id = ?").run(order_id);
@@ -536,7 +719,7 @@ app.post("/api/orders/clear", (req, res) => {
 // ----------------------------------------------------
 // CHECKOUT & EMISIÓN DE FACTURA/TIQUETE HACIENDA
 // ----------------------------------------------------
-app.post("/api/orders/checkout", async (req, res) => {
+app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, res) => {
   try {
     const {
       order_id,
@@ -550,19 +733,35 @@ app.post("/api/orders/checkout", async (req, res) => {
     const order = req.db.prepare("SELECT * FROM orders WHERE id = ?").get(order_id);
     if (!order) return res.status(404).json({ error: "Orden no encontrada" });
 
+    // FASE 2.3: Idempotencia: si ya está pagada, responder 409
+    if (order.status === "paid") {
+      return res.status(409).json({ error: "Esta orden ya fue cobrada y pagada anteriormente." });
+    }
+
     const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(order_id);
     if (items.length === 0) return res.status(400).json({ error: "La orden no tiene productos" });
+
+    // FASE 2.3: Para efectivo valida amount_paid >= total
+    const paidAmount = Number(amount_paid) || order.total;
+    if (payment_method === "01" && paidAmount < order.total) {
+      return res.status(400).json({ error: `El monto entregado en efectivo (₡${paidAmount}) es menor al total de la orden (₡${order.total}).` });
+    }
+
+    // FASE 2.3: Exige turno abierto (400 si no hay)
+    const openShift = req.db.prepare("SELECT id FROM cash_shifts WHERE status = 'abierta' ORDER BY id DESC LIMIT 1").get();
+    if (!openShift) {
+      return res.status(400).json({ error: "No se puede cobrar sin un turno de caja abierto. Por favor abre caja primero." });
+    }
 
     const finalCustName = customer.name || order.customer_name || "Cliente Contado";
     const finalCustId = customer.id_number || order.customer_id || "";
     const finalCustEmail = customer.email || order.customer_email || "";
 
     const consecutiveSeq = req.db.prepare("SELECT COUNT(*) + 1 as c FROM sales").get().c;
-    const paidAmount = Number(amount_paid) || order.total;
     const change = Math.max(0, paidAmount - order.total);
 
     const invoiceResult = await emitirDocumentoHacienda({
-      haciendaApiUrl: config.hacienda_api_url || "http://localhost:3095",
+      haciendaApiUrl: HACIENDA_API_URL,
       docType: doc_type,
       customer: {
         name: finalCustName,
@@ -590,7 +789,7 @@ app.post("/api/orders/checkout", async (req, res) => {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       order_id,
-      order.shift_id,
+      openShift.id,
       req.user.id,
       invoiceResult.consecutive,
       invoiceResult.clave,
@@ -621,7 +820,7 @@ app.post("/api/orders/checkout", async (req, res) => {
       `).run(it.quantity, it.product_id);
     }
 
-    req.db.prepare("UPDATE orders SET status = 'paid' WHERE id = ?").run(order_id);
+    req.db.prepare("UPDATE orders SET status = 'paid', shift_id = ? WHERE id = ?").run(openShift.id, order_id);
 
     if (order.table_id) {
       req.db.prepare("UPDATE tables SET status = 'libre', current_order_id = NULL WHERE id = ?").run(order.table_id);
@@ -645,7 +844,7 @@ app.post("/api/orders/checkout", async (req, res) => {
 // ----------------------------------------------------
 // AI CASHIER COPILOT ENDPOINT (PER TENANT)
 // ----------------------------------------------------
-app.post("/api/ai/command", async (req, res) => {
+app.post("/api/ai/command", requireRole("admin", "cashier", "waiter"), async (req, res) => {
   try {
     const { prompt, order_id } = req.body;
     if (!prompt) return res.status(400).json({ error: "Comando vacío" });
@@ -675,7 +874,7 @@ app.post("/api/ai/command", async (req, res) => {
 // ----------------------------------------------------
 // SALES HISTORY & REPORTS & RECEIPT HTML (PER TENANT)
 // ----------------------------------------------------
-app.get("/api/sales", (req, res) => {
+app.get("/api/sales", requireRole("admin", "cashier"), (req, res) => {
   const { limit = 50, date } = req.query;
   let q = "SELECT s.*, u.name as cashier_name FROM sales s LEFT JOIN users u ON s.user_id = u.id";
   const params = [];
@@ -692,7 +891,7 @@ app.get("/api/sales", (req, res) => {
   res.json({ sales });
 });
 
-app.get("/api/sales/:id", (req, res) => {
+app.get("/api/sales/:id", requireRole("admin", "cashier"), (req, res) => {
   const sale = req.db.prepare("SELECT s.*, u.name as cashier_name FROM sales s LEFT JOIN users u ON s.user_id = u.id WHERE s.id = ?").get(req.params.id);
   if (!sale) return res.status(404).json({ error: "Venta no encontrada" });
 
@@ -700,6 +899,7 @@ app.get("/api/sales/:id", (req, res) => {
   res.json({ sale, items });
 });
 
+// FASE 1.9 (XSS): Escapar con escapeHtml TODO valor interpolado en receipt-html
 app.get("/api/sales/:id/receipt-html", async (req, res) => {
   const sale = req.db.prepare("SELECT s.*, u.name as cashier_name FROM sales s LEFT JOIN users u ON s.user_id = u.id WHERE s.id = ?").get(req.params.id);
   if (!sale) return res.status(404).send("Venta no encontrada");
@@ -711,17 +911,21 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
   const payMap = { "01": "Efectivo", "02": "Tarjeta Débito/Crédito", "04": "SINPE Móvil", "99": "Mixto" };
 
   let qrImg = "";
-  if (sale.clave) {
+  // FASE 2.4: Solo mostrar QR oficial si status es aceptado o enviado
+  if (sale.clave && sale.hacienda_status !== "local_simulado") {
     const qrcode = require("qrcode");
     qrImg = await qrcode.toDataURL(`https://atv.hacienda.go.cr/consultas/facturas?clave=${sale.clave}`, { margin: 1, width: 140 });
   }
+
+  const isLocalSim = sale.hacienda_status === "local_simulado" || sale.doc_type === "00";
+  const disclaimer = isLocalSim ? `<div class="text-center bold" style="color: #c00; font-size: 11px; margin: 4px 0;">*** NO VÁLIDO COMO COMPROBANTE ELECTRÓNICO ***</div>` : "";
 
   const html = `
     <!DOCTYPE html>
     <html lang="es">
     <head>
       <meta charset="UTF-8">
-      <title>Comprobante ${sale.consecutive}</title>
+      <title>Comprobante ${escapeHtml(sale.consecutive)}</title>
       <style>
         body { font-family: 'Courier New', monospace; font-size: 13px; max-width: 320px; margin: 0 auto; padding: 12px; color: #111; }
         .text-center { text-align: center; }
@@ -737,20 +941,21 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
     </head>
     <body>
       <button class="print-btn" onclick="window.print()">🖨️ IMPRIMIR COMPROBANTE</button>
-      <div class="text-center bold" style="font-size: 16px;">${config.business_name}</div>
-      <div class="text-center">${config.commercial_name || ''}</div>
-      <div class="text-center">Cédula: ${config.id_number}</div>
-      <div class="text-center">Tel: ${config.phone || ''}</div>
-      <div class="text-center">${config.address || ''}</div>
+      <div class="text-center bold" style="font-size: 16px;">${escapeHtml(config.business_name)}</div>
+      ${config.commercial_name ? `<div class="text-center">${escapeHtml(config.commercial_name)}</div>` : ''}
+      <div class="text-center">Cédula: ${escapeHtml(config.id_number)}</div>
+      ${config.phone ? `<div class="text-center">Tel: ${escapeHtml(config.phone)}</div>` : ''}
+      ${config.address ? `<div class="text-center">${escapeHtml(config.address)}</div>` : ''}
       <div class="divider"></div>
-      <div class="text-center bold" style="font-size: 14px;">${docTypeName}</div>
-      <div><b>Consecutivo:</b> ${sale.consecutive}</div>
-      ${sale.clave ? `<div style="font-size: 10px; word-break: break-all;"><b>Clave Hacienda:</b> ${sale.clave}</div>` : ''}
-      <div><b>Fecha:</b> ${sale.created_at}</div>
-      <div><b>Cajero:</b> ${sale.cashier_name || 'Cajero 1'}</div>
+      <div class="text-center bold" style="font-size: 14px;">${escapeHtml(docTypeName)}</div>
+      ${disclaimer}
+      <div><b>Consecutivo:</b> ${escapeHtml(sale.consecutive)}</div>
+      ${sale.clave ? `<div style="font-size: 10px; word-break: break-all;"><b>Clave:</b> ${escapeHtml(sale.clave)}</div>` : ''}
+      <div><b>Fecha:</b> ${escapeHtml(sale.created_at)}</div>
+      <div><b>Cajero:</b> ${escapeHtml(sale.cashier_name || 'Cajero 1')}</div>
       <div class="divider"></div>
-      <div><b>Cliente:</b> ${sale.customer_name}</div>
-      ${sale.customer_id ? `<div><b>Cédula Cliente:</b> ${sale.customer_id}</div>` : ''}
+      <div><b>Cliente:</b> ${escapeHtml(sale.customer_name)}</div>
+      ${sale.customer_id ? `<div><b>Cédula Cliente:</b> ${escapeHtml(sale.customer_id)}</div>` : ''}
       <div class="divider"></div>
       <table>
         <thead>
@@ -762,22 +967,22 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
         <tbody>
           ${items.map(it => `
             <tr>
-              <td>${it.quantity}x ${it.product_name} ${it.notes ? `(${it.notes})` : ''}</td>
-              <td class="text-right">₡${it.total.toLocaleString("es-CR")}</td>
+              <td>${Number(it.quantity)}x ${escapeHtml(it.product_name)} ${it.notes ? `(${escapeHtml(it.notes)})` : ''}</td>
+              <td class="text-right">₡${Number(it.total).toLocaleString("es-CR")}</td>
             </tr>
           `).join('')}
         </tbody>
       </table>
       <div class="divider"></div>
-      <div class="row"><span>Subtotal:</span><span>₡${sale.subtotal.toLocaleString("es-CR")}</span></div>
-      ${sale.discount > 0 ? `<div class="row"><span>Descuento:</span><span>-₡${sale.discount.toLocaleString("es-CR")}</span></div>` : ''}
-      <div class="row"><span>IVA:</span><span>₡${sale.tax.toLocaleString("es-CR")}</span></div>
-      ${sale.service_charge > 0 ? `<div class="row"><span>10% Servicio Ley:</span><span>₡${sale.service_charge.toLocaleString("es-CR")}</span></div>` : ''}
-      <div class="row bold" style="font-size: 15px;"><span>TOTAL:</span><span>₡${sale.total.toLocaleString("es-CR")}</span></div>
+      <div class="row"><span>Subtotal:</span><span>₡${Number(sale.subtotal).toLocaleString("es-CR")}</span></div>
+      ${sale.discount > 0 ? `<div class="row"><span>Descuento:</span><span>-₡${Number(sale.discount).toLocaleString("es-CR")}</span></div>` : ''}
+      <div class="row"><span>IVA:</span><span>₡${Number(sale.tax).toLocaleString("es-CR")}</span></div>
+      ${sale.service_charge > 0 ? `<div class="row"><span>10% Servicio Ley:</span><span>₡${Number(sale.service_charge).toLocaleString("es-CR")}</span></div>` : ''}
+      <div class="row bold" style="font-size: 15px;"><span>TOTAL:</span><span>₡${Number(sale.total).toLocaleString("es-CR")}</span></div>
       <div class="divider"></div>
-      <div class="row"><span>Medio de Pago:</span><span>${payMap[sale.payment_method] || 'Efectivo'}</span></div>
-      <div class="row"><span>Monto Entregado:</span><span>₡${sale.amount_paid.toLocaleString("es-CR")}</span></div>
-      <div class="row"><span>Cambio / Vuelto:</span><span>₡${sale.change_amount.toLocaleString("es-CR")}</span></div>
+      <div class="row"><span>Medio de Pago:</span><span>${escapeHtml(payMap[sale.payment_method] || 'Efectivo')}</span></div>
+      <div class="row"><span>Monto Entregado:</span><span>₡${Number(sale.amount_paid).toLocaleString("es-CR")}</span></div>
+      <div class="row"><span>Cambio / Vuelto:</span><span>₡${Number(sale.change_amount).toLocaleString("es-CR")}</span></div>
       <div class="divider"></div>
       ${qrImg ? `
         <div class="text-center" style="margin: 8px 0;">
@@ -786,7 +991,7 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
         </div>
       ` : ''}
       <div class="text-center" style="white-space: pre-line; font-size: 11px; margin-top: 6px;">
-        ${config.receipt_footer || 'Gracias por su preferencia'}
+        ${escapeHtml(config.receipt_footer || 'Gracias por su preferencia')}
       </div>
     </body>
     </html>
@@ -799,7 +1004,7 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
 // ----------------------------------------------------
 // DASHBOARD STATS (PER TENANT)
 // ----------------------------------------------------
-app.get("/api/dashboard/stats", (req, res) => {
+app.get("/api/dashboard/stats", requireRole("admin"), (req, res) => {
   const today = req.db.prepare(`
     SELECT
       COUNT(*) as total_sales,
@@ -839,7 +1044,7 @@ app.get("/api/public/catalog/:slug", (req, res) => {
     const tenantDb = getTenantDb(tenant.id);
     const config = getTenantConfig(tenantDb);
     const categories = tenantDb.prepare("SELECT * FROM categories ORDER BY id ASC").all();
-    const products = tenantDb.prepare("SELECT id, barcode, sku, name, description, category_id, price, tax_rate, unit, image_url FROM products WHERE active = 1 ORDER BY name ASC").all();
+    const products = tenantDb.prepare("SELECT id, barcode, sku, name, description, category_id, price, tax_rate, unit, image_url, cabys_code FROM products WHERE active = 1 ORDER BY name ASC").all();
 
     res.json({
       ok: true,
@@ -864,7 +1069,7 @@ app.get("/api/public/catalog/:slug", (req, res) => {
 // ----------------------------------------------------
 // KITCHEN DISPLAY SYSTEM (KDS) ENDPOINTS
 // ----------------------------------------------------
-app.get("/api/kds/orders", (req, res) => {
+app.get("/api/kds/orders", requireRole("admin", "cashier", "waiter"), (req, res) => {
   try {
     const activeOrders = req.db.prepare(`
       SELECT o.id, o.order_type, o.table_id, o.customer_name, o.notes, o.created_at, t.name as table_name
@@ -892,9 +1097,9 @@ app.get("/api/kds/orders", (req, res) => {
   }
 });
 
-app.post("/api/kds/items/:itemId/status", (req, res) => {
+app.post("/api/kds/items/:itemId/status", requireRole("admin", "cashier", "waiter"), (req, res) => {
   try {
-    const { status } = req.body; // pendiente, cocinando, listo, entregado
+    const { status } = req.body;
     req.db.prepare("UPDATE order_items SET kitchen_status = ? WHERE id = ?").run(status, req.params.itemId);
     res.json({ ok: true, status });
   } catch (err) {
@@ -902,7 +1107,7 @@ app.post("/api/kds/items/:itemId/status", (req, res) => {
   }
 });
 
-app.post("/api/kds/orders/:orderId/done", (req, res) => {
+app.post("/api/kds/orders/:orderId/done", requireRole("admin", "cashier", "waiter"), (req, res) => {
   try {
     req.db.prepare("UPDATE order_items SET kitchen_status = 'listo' WHERE order_id = ?").run(req.params.orderId);
     res.json({ ok: true });
@@ -914,7 +1119,7 @@ app.post("/api/kds/orders/:orderId/done", (req, res) => {
 // ----------------------------------------------------
 // EXPORTACIÓN CONTABLE EXCEL / CSV (D-104 HACIENDA)
 // ----------------------------------------------------
-app.get("/api/reports/sales-csv", (req, res) => {
+app.get("/api/reports/sales-csv", requireRole("admin"), (req, res) => {
   try {
     const { from, to } = req.query;
     let query = `
@@ -940,23 +1145,39 @@ app.get("/api/reports/sales-csv", (req, res) => {
 
     const sales = req.db.prepare(query).all(...params);
 
-    // CSV Header with BOM for Excel UTF-8
+    // FASE 2.9: Renombrar a "Exportar ventas (CSV)" y agregar desglose de base e IVA por tarifa (13, 4, 2, 1, 0)
+    // El ticket interno (00) se separa según FASE 2.8
     let csv = "\uFEFF";
-    csv += "ID;Fecha;Consecutivo;Clave Hacienda;Tipo Documento;Cliente;Cedula;Medio de Pago;Cajero;Subtotal;Descuento;IVA;Servicio Ley 10%;Total;Estado Hacienda\r\n";
+    csv += "ID;Fecha;Consecutivo;Clave Hacienda;Tipo Documento;Cliente;Cedula;Medio de Pago;Cajero;Subtotal;Descuento;Base 13%;IVA 13%;Base 4%;IVA 4%;Base 2%;IVA 2%;Base 1%;IVA 1%;Base 0% (Exento);Servicio Ley 10%;Total;Estado Hacienda;Anulado\r\n";
 
-    const docMap = { "01": "Factura Electrónica", "04": "Tiquete Electrónico", "00": "Ticket Interno" };
+    const docMap = { "01": "Factura Electrónica", "04": "Tiquete Electrónico", "00": "Ticket Interno", "03": "Nota de Crédito" };
     const payMap = { "01": "Efectivo", "02": "Tarjeta", "04": "SINPE Móvil", "99": "Mixto" };
 
     for (const s of sales) {
+      // FASE 2.8: El Ticket Interno (00) se identifica claramente
       const docName = docMap[s.doc_type] || s.doc_type;
       const payName = payMap[s.payment_method] || s.payment_method;
       const cleanCustomer = (s.customer_name || "").replace(/;/g, " ");
       const cleanClave = s.clave || "N/A";
 
-      csv += `${s.id};"${s.created_at}";"${s.consecutive}";"${cleanClave}";"${docName}";"${cleanCustomer}";"${s.customer_id || ''}";"${payName}";"${s.cashier_name || ''}";${s.subtotal};${s.discount};${s.tax};${s.service_charge};${s.total};"${s.hacienda_status}"\r\n`;
+      // Obtener desglose por tarifa de items si existen
+      const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(s.order_id);
+      let b13 = 0, i13 = 0, b4 = 0, i4 = 0, b2 = 0, i2 = 0, b1 = 0, i1 = 0, b0 = 0;
+      for (const it of items) {
+        const rate = Number(it.tax_rate);
+        const sub = Number(it.unit_price) * Number(it.quantity);
+        const tax = Number(it.tax_amount || 0);
+        if (rate >= 13) { b13 += sub; i13 += tax; }
+        else if (rate >= 4) { b4 += sub; i4 += tax; }
+        else if (rate >= 2) { b2 += sub; i2 += tax; }
+        else if (rate >= 1) { b1 += sub; i1 += tax; }
+        else { b0 += sub; }
+      }
+
+      csv += `${s.id};"${s.created_at}";"${s.consecutive}";"${cleanClave}";"${docName}";"${cleanCustomer}";"${s.customer_id || ''}";"${payName}";"${s.cashier_name || ''}";${s.subtotal};${s.discount};${b13};${i13};${b4};${i4};${b2};${i2};${b1};${i1};${b0};${s.service_charge};${s.total};"${s.hacienda_status}";${s.is_voided ? 'SI' : 'NO'}\r\n`;
     }
 
-    const filename = `Reporte_Ventas_D104_${new Date().toISOString().slice(0, 10)}.csv`;
+    const filename = `Reporte_Ventas_${new Date().toISOString().slice(0, 10)}.csv`;
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.send(csv);
@@ -966,9 +1187,17 @@ app.get("/api/reports/sales-csv", (req, res) => {
 });
 
 // ----------------------------------------------------
-// RESET DEMO SALES (PER TENANT)
+// RESET DEMO SALES (FASE 1.7)
+// Solo funciona si tenant.slug === 'demo' y el rol es admin.
+// En tenants reales responde 403 y nunca borra ventas.
 // ----------------------------------------------------
-app.post("/api/sales/reset-demo", (req, res) => {
+app.post("/api/sales/reset-demo", requireRole("admin"), (req, res) => {
+  if (req.tenant.slug !== "demo") {
+    return res.status(403).json({
+      error: "Acción no permitida: el reinicio de datos de prueba solo está disponible para el tenant demo."
+    });
+  }
+
   req.db.exec(`
     DELETE FROM sales;
     DELETE FROM order_items;
@@ -980,12 +1209,11 @@ app.post("/api/sales/reset-demo", (req, res) => {
 });
 
 // ----------------------------------------------------
-// HACIENDA HEALTH CHECK
+// HACIENDA HEALTH CHECK (FASE 1.8: usa HACIENDA_API_URL)
 // ----------------------------------------------------
-app.get("/api/hacienda/status", async (req, res) => {
-  const config = getTenantConfig(req.db);
+app.get("/api/hacienda/status", async (_req, res) => {
   try {
-    const r = await fetch(`${config.hacienda_api_url}/api/health`, { signal: AbortSignal.timeout(1500) });
+    const r = await fetch(`${HACIENDA_API_URL}/api/health`, { signal: AbortSignal.timeout(1500) });
     if (r.ok) {
       const data = await r.json();
       return res.json({ online: true, ...data });

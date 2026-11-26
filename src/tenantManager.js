@@ -1,7 +1,15 @@
+"use strict";
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { DatabaseSync } = require("node:sqlite");
+const {
+  hashSecretSync,
+  verifySecret,
+  validatePin,
+  randomPin,
+  EMAIL_RE
+} = require("./security");
 
 // DATA_DIR configurable para poder probar sin tocar las bases de producción
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, "..", "data");
@@ -16,7 +24,7 @@ masterDb.exec("PRAGMA journal_mode = WAL;");
 masterDb.exec("PRAGMA foreign_keys = ON;");
 
 function hashPassword(pass) {
-  return crypto.createHash("sha256").update(String(pass)).digest("hex");
+  return hashSecretSync(pass);
 }
 
 function initMasterDb() {
@@ -25,7 +33,7 @@ function initMasterDb() {
       id TEXT PRIMARY KEY,
       slug TEXT UNIQUE NOT NULL,
       business_name TEXT NOT NULL,
-      business_type TEXT NOT NULL DEFAULT 'supermarket', -- supermarket, restaurant, retail, services
+      business_type TEXT NOT NULL DEFAULT 'supermarket',
       email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
       plan TEXT NOT NULL DEFAULT 'pro',
@@ -40,9 +48,20 @@ function initMasterDb() {
       user_name TEXT NOT NULL,
       user_role TEXT NOT NULL DEFAULT 'admin',
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      expires_at TEXT,
+      last_seen TEXT,
       FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
     );
   `);
+
+  // Migración segura: agregar columnas expires_at y last_seen si no existen
+  const sessionCols = masterDb.prepare("PRAGMA table_info(sessions)").all().map(c => c.name);
+  if (!sessionCols.includes("expires_at")) {
+    masterDb.exec("ALTER TABLE sessions ADD COLUMN expires_at TEXT;");
+  }
+  if (!sessionCols.includes("last_seen")) {
+    masterDb.exec("ALTER TABLE sessions ADD COLUMN last_seen TEXT;");
+  }
 
   // Create default demo tenant if empty
   const demoTenant = masterDb.prepare("SELECT id FROM tenants WHERE slug = 'demo'").get();
@@ -51,15 +70,14 @@ function initMasterDb() {
     masterDb.prepare(`
       INSERT INTO tenants (id, slug, business_name, business_type, email, password_hash, plan)
       VALUES (?, 'demo', 'Supermercado AuraFlow Market', 'supermarket', 'demo@auraflowtech.lat', ?, 'pro')
-    `).run(demoId, hashPassword("demo1234"));
+    `).run(demoId, hashSecretSync("demo1234"));
 
-    // If pos.db exists, move it or initialize demo database
     const oldDbPath = path.join(DATA_DIR, "pos.db");
     const demoDbPath = path.join(TENANTS_DIR, `${demoId}.db`);
     if (fs.existsSync(oldDbPath) && !fs.existsSync(demoDbPath)) {
       fs.copyFileSync(oldDbPath, demoDbPath);
     } else {
-      provisionNewTenantDb(demoId, "Supermercado AuraFlow Market", "supermarket", "Administrador Principal", hashPassword("1234"));
+      provisionNewTenantDb(demoId, "Supermercado AuraFlow Market", "supermarket", "Administrador Principal", hashSecretSync("1234"));
     }
   }
 }
@@ -85,7 +103,6 @@ function getTenantDb(tenantId) {
   return db;
 }
 
-// Seed catalog for new tenants based on their selected business type
 function seedTenantCatalog(db, businessType) {
   const categoriesByType = {
     supermarket: [
@@ -169,7 +186,6 @@ function seedTenantCatalog(db, businessType) {
   }
 }
 
-// Seed tables for restaurant mode
 function seedTenantTables(db) {
   const tables = [
     { number: 1, name: "Mesa 1", zone: "Salón Principal", capacity: 4 },
@@ -187,8 +203,7 @@ function seedTenantTables(db) {
   }
 }
 
-// Provision a brand new isolated database for a new registered business
-function provisionNewTenantDb(tenantId, businessName, businessType, adminName = "Administrador", adminPinHash = null) {
+function provisionNewTenantDb(tenantId, businessName, businessType, adminName = "Administrador", adminPinHash = null, cajeroPinHash = null, meseroPinHash = null) {
   const dbPath = path.join(TENANTS_DIR, `${tenantId}.db`);
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
@@ -223,7 +238,6 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       receipt_header TEXT DEFAULT '*** GRACIAS POR SU PREFERENCIA ***',
       receipt_footer TEXT DEFAULT 'Autorizado por DGT Hacienda CR\nAuraFlow POS v2.0',
       hacienda_enabled INTEGER NOT NULL DEFAULT 1,
-      hacienda_api_url TEXT NOT NULL DEFAULT 'http://localhost:3095',
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
@@ -253,6 +267,7 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       image_url TEXT,
       modifiers_json TEXT DEFAULT '[]',
       active INTEGER NOT NULL DEFAULT 1,
+      cabys_code TEXT,
       FOREIGN KEY (category_id) REFERENCES categories (id)
     );
 
@@ -297,9 +312,11 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       status TEXT NOT NULL DEFAULT 'pending',
       subtotal REAL NOT NULL DEFAULT 0,
       discount REAL NOT NULL DEFAULT 0,
+      discount_amount REAL NOT NULL DEFAULT 0,
       tax REAL NOT NULL DEFAULT 0,
       service_charge REAL NOT NULL DEFAULT 0,
       total REAL NOT NULL DEFAULT 0,
+      terminal_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       FOREIGN KEY (shift_id) REFERENCES cash_shifts (id),
@@ -321,6 +338,7 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       total REAL NOT NULL DEFAULT 0,
       notes TEXT,
       kitchen_status TEXT NOT NULL DEFAULT 'pendiente',
+      sent_to_kitchen_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE,
       FOREIGN KEY (product_id) REFERENCES products (id)
@@ -348,32 +366,44 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       total REAL NOT NULL DEFAULT 0,
       invoice_ref_id INTEGER,
       raw_json TEXT,
+      is_voided INTEGER NOT NULL DEFAULT 0,
+      voided_at TEXT,
+      void_reason TEXT,
+      void_clave TEXT,
+      void_consecutive TEXT,
+      terminal_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       FOREIGN KEY (order_id) REFERENCES orders (id),
       FOREIGN KEY (shift_id) REFERENCES cash_shifts (id),
       FOREIGN KEY (user_id) REFERENCES users (id)
     );
+
+    CREATE TABLE IF NOT EXISTS counters (
+      doc_type TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      terminal TEXT NOT NULL,
+      last_value INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (doc_type, branch, terminal)
+    );
   `);
 
-  // Insert initial business config
   db.prepare(`
     INSERT INTO business_config (id, business_type, business_name, commercial_name)
     VALUES (1, ?, ?, ?)
   `).run(businessType, businessName, businessName);
 
-  // Insert default admin user and cashiers
-  const defaultPin = adminPinHash || hashPassword("1234");
+  const defaultAdminPin = adminPinHash || hashSecretSync("9876");
+  const defaultCajeroPin = cajeroPinHash || hashSecretSync(randomPin(4));
+  const defaultMeseroPin = meseroPinHash || hashSecretSync(randomPin(4));
+
   db.prepare(`
     INSERT INTO users (username, name, role, pin_hash)
     VALUES ('admin', ?, 'admin', ?),
            ('cajero1', 'Cajero 1', 'cashier', ?),
            ('mesero1', 'Mesero 1', 'waiter', ?)
-  `).run(adminName, defaultPin, hashPassword("1111"), hashPassword("2222"));
+  `).run(adminName, defaultAdminPin, defaultCajeroPin, defaultMeseroPin);
 
-  // Seed Catalog
   seedTenantCatalog(db, businessType);
-
-  // Seed Tables if restaurant
   seedTenantTables(db);
 
   tenantConnections.set(tenantId, db);
@@ -381,63 +411,114 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
 }
 
 // Register a new tenant account
-function registerTenant({ business_name, business_type = "supermarket", email, password, admin_name = "Administrador Principal", admin_pin = "1234" }) {
+function registerTenant({ business_name, business_type = "supermarket", email, password, admin_name = "Administrador Principal", admin_pin }) {
   if (!business_name || !email || !password) {
     throw new Error("Nombre del negocio, correo y contraseña son obligatorios");
   }
 
   const cleanEmail = email.trim().toLowerCase();
+  if (!EMAIL_RE.test(cleanEmail)) {
+    throw new Error("Formato de correo electrónico inválido");
+  }
+
+  if (password.length < 8) {
+    throw new Error("La contraseña debe tener al menos 8 caracteres");
+  }
+
+  // Validar admin_pin: 4 a 6 dígitos numéricos, distinto de 1234
+  if (!admin_pin) {
+    throw new Error("admin_pin es obligatorio para el administrador");
+  }
+  const pinErr = validatePin(admin_pin, { label: "PIN del administrador" });
+  if (pinErr) {
+    throw new Error(pinErr);
+  }
+
   const existing = masterDb.prepare("SELECT id FROM tenants WHERE email = ?").get(cleanEmail);
   if (existing) {
     throw new Error("Ya existe un negocio registrado con este correo electrónico");
   }
 
-  // Generate unique slug & tenant ID
   const baseSlug = business_name.toLowerCase().replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-").slice(0, 30);
   const randomSuffix = crypto.randomBytes(3).toString("hex");
   const slug = `${baseSlug}-${randomSuffix}`;
   const tenantId = `tenant_${Date.now()}_${randomSuffix}`;
 
-  const passHash = hashPassword(password);
-  const pinHash = hashPassword(admin_pin);
+  const passHash = hashSecretSync(password);
+  const adminPinHash = hashSecretSync(admin_pin);
 
-  // Insert into master DB
+  // Crear PINs aleatorios para cajero1 y mesero1 (mostrados una sola vez)
+  const cajero1Pin = randomPin(4);
+  const mesero1Pin = randomPin(4);
+  const cajeroPinHash = hashSecretSync(cajero1Pin);
+  const meseroPinHash = hashSecretSync(mesero1Pin);
+
   masterDb.prepare(`
     INSERT INTO tenants (id, slug, business_name, business_type, email, password_hash)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(tenantId, slug, business_name, business_type, cleanEmail, passHash);
 
-  // Provision independent SQLite database
-  provisionNewTenantDb(tenantId, business_name, business_type, admin_name, pinHash);
+  provisionNewTenantDb(tenantId, business_name, business_type, admin_name, adminPinHash, cajeroPinHash, meseroPinHash);
 
-  // Create session token
-  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
+  // Sesión dura 12 horas
+  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(16).toString("hex")}`;
+  const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+
   masterDb.prepare(`
-    INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role)
-    VALUES (?, ?, 1, ?, 'admin')
-  `).run(token, tenantId, admin_name);
+    INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role, expires_at, last_seen)
+    VALUES (?, ?, 1, ?, 'admin', ?, ?)
+  `).run(token, tenantId, admin_name, expiresAt, now);
 
   const tenant = masterDb.prepare("SELECT id, slug, business_name, business_type, email, plan FROM tenants WHERE id = ?").get(tenantId);
-  return { tenant, token, user: { id: 1, username: "admin", name: admin_name, role: "admin" } };
+  return {
+    tenant,
+    token,
+    user: { id: 1, username: "admin", name: admin_name, role: "admin" },
+    initial_pins: {
+      cajero1: cajero1Pin,
+      mesero1: mesero1Pin,
+      notice: "Guarda estos PINs iniciales. No se volverán a mostrar."
+    }
+  };
 }
 
 // Authenticate tenant user
-function loginTenant({ email, password }) {
+async function loginTenant({ email, password }) {
   const cleanEmail = email.trim().toLowerCase();
   const tenant = masterDb.prepare("SELECT * FROM tenants WHERE email = ? AND status = 'active'").get(cleanEmail);
   if (!tenant) {
     throw new Error("Correo o contraseña incorrectos");
   }
 
-  if (tenant.password_hash !== hashPassword(password)) {
+  const verify = await verifySecret(password, tenant.password_hash);
+  if (!verify.ok) {
     throw new Error("Correo o contraseña incorrectos");
   }
 
-  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(12).toString("hex")}`;
+  // Migración transparente: si el hash era sha256 antiguo, actualizar a scrypt
+  if (verify.needsRehash) {
+    const newHash = hashSecretSync(password);
+    masterDb.prepare("UPDATE tenants SET password_hash = ? WHERE id = ?").run(newHash, tenant.id);
+  }
+
+  // Eliminar sesiones expiradas en cada login
+  const nowIso = new Date().toISOString();
+  masterDb.prepare("DELETE FROM sessions WHERE expires_at IS NOT NULL AND expires_at < ?").run(nowIso);
+
+  // Obtener el rol real del usuario desde la base de datos del tenant
+  const tenantDb = getTenantDb(tenant.id);
+  const adminUser = tenantDb.prepare("SELECT id, username, name, role FROM users WHERE role = 'admin' LIMIT 1").get() ||
+                    tenantDb.prepare("SELECT id, username, name, role FROM users ORDER BY id ASC LIMIT 1").get() ||
+                    { id: 1, username: "admin", name: "Administrador", role: "admin" };
+
+  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(16).toString("hex")}`;
+  const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+
   masterDb.prepare(`
-    INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role)
-    VALUES (?, ?, 1, 'Administrador', 'admin')
-  `).run(token, tenant.id);
+    INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role, expires_at, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(token, tenant.id, adminUser.id, adminUser.name, adminUser.role, expiresAt, nowIso);
 
   return {
     tenant: {
@@ -449,7 +530,40 @@ function loginTenant({ email, password }) {
       plan: tenant.plan
     },
     token,
-    user: { id: 1, username: "admin", name: "Administrador", role: "admin" }
+    user: { id: adminUser.id, username: adminUser.username, name: adminUser.name, role: adminUser.role }
+  };
+}
+
+// Crear sesión de solo lectura para demo (rol "viewer")
+function createDemoSession() {
+  const demoTenant = masterDb.prepare("SELECT * FROM tenants WHERE slug = 'demo' AND status = 'active'").get();
+  if (!demoTenant) {
+    throw new Error("Tenant demo no disponible");
+  }
+
+  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(16).toString("hex")}`;
+  const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+  const nowIso = new Date().toISOString();
+
+  // Limpiar sesiones expiradas
+  masterDb.prepare("DELETE FROM sessions WHERE expires_at IS NOT NULL AND expires_at < ?").run(nowIso);
+
+  masterDb.prepare(`
+    INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role, expires_at, last_seen)
+    VALUES (?, ?, 0, 'Visitante Demo', 'viewer', ?, ?)
+  `).run(token, demoTenant.id, expiresAt, nowIso);
+
+  return {
+    tenant: {
+      id: demoTenant.id,
+      slug: demoTenant.slug,
+      business_name: demoTenant.business_name,
+      business_type: demoTenant.business_type,
+      email: demoTenant.email,
+      plan: demoTenant.plan
+    },
+    token,
+    user: { id: 0, username: "demo_viewer", name: "Visitante Demo", role: "viewer" }
   };
 }
 
@@ -459,6 +573,7 @@ module.exports = {
   getTenantDb,
   registerTenant,
   loginTenant,
+  createDemoSession,
   hashPassword,
   TENANTS_DIR
 };

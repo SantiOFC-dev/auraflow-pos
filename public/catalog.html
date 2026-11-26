@@ -139,6 +139,8 @@
 
     function renderProducts() {
       const container = document.getElementById("productsGrid");
+      container.textContent = "";
+
       const filtered = catalogData.products.filter(p => {
         const matchCat = selectedCat === "all" || p.category_id === Number(selectedCat);
         const matchSearch = !searchQuery || p.name.toLowerCase().includes(searchQuery) || (p.description && p.description.toLowerCase().includes(searchQuery));
@@ -146,27 +148,58 @@
       });
 
       if (filtered.length === 0) {
-        container.innerHTML = `<div class="text-center py-12 text-slate-500 text-xs">No hay productos que coincidan con la búsqueda.</div>`;
+        const emptyDiv = document.createElement("div");
+        emptyDiv.className = "text-center py-12 text-slate-500 text-xs";
+        emptyDiv.textContent = "No hay productos que coincidan con la búsqueda.";
+        container.appendChild(emptyDiv);
         return;
       }
 
-      container.innerHTML = filtered.map(p => `
-        <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex items-center justify-between shadow-sm hover:border-slate-700 transition">
-          <div class="flex-1 pr-3">
-            <h3 class="font-bold text-sm text-white">${p.name}</h3>
-            ${p.description ? `<p class="text-xs text-slate-400 mt-0.5 line-clamp-2">${p.description}</p>` : ''}
-            <div class="mt-2 text-xs text-slate-400 flex items-center gap-2">
-              <span class="text-[10px] bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded font-mono">${p.unit === 'kg' ? 'Por Kilo' : 'Unidad'}</span>
-              <span>IVA ${p.tax_rate}% incl.</span>
-            </div>
-          </div>
-          <div class="text-right shrink-0">
-            <div class="text-base font-black text-white font-mono">
-              ₡${p.price.toLocaleString("es-CR")}
-            </div>
-          </div>
-        </div>
-      `).join('');
+      filtered.forEach(p => {
+        const card = document.createElement("div");
+        card.className = "bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex items-center justify-between shadow-sm hover:border-slate-700 transition";
+
+        const left = document.createElement("div");
+        left.className = "flex-1 pr-3";
+
+        const title = document.createElement("h3");
+        title.className = "font-bold text-sm text-white";
+        title.textContent = p.name;
+        left.appendChild(title);
+
+        if (p.description) {
+          const desc = document.createElement("p");
+          desc.className = "text-xs text-slate-400 mt-0.5 line-clamp-2";
+          desc.textContent = p.description;
+          left.appendChild(desc);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "mt-2 text-xs text-slate-400 flex items-center gap-2";
+
+        const unitBadge = document.createElement("span");
+        unitBadge.className = "text-[10px] bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded font-mono";
+        unitBadge.textContent = p.unit === "kg" ? "Por Kilo" : "Unidad";
+        meta.appendChild(unitBadge);
+
+        const vatSpan = document.createElement("span");
+        vatSpan.textContent = `IVA ${p.tax_rate}% incl.`;
+        meta.appendChild(vatSpan);
+
+        left.appendChild(meta);
+        card.appendChild(left);
+
+        const right = document.createElement("div");
+        right.className = "text-right shrink-0";
+
+        const price = document.createElement("div");
+        price.className = "text-base font-black text-white font-mono";
+        price.textContent = `₡${Number(p.price).toLocaleString("es-CR")}`;
+        right.appendChild(price);
+
+        card.appendChild(right);
+        container.appendChild(card);
+      });
     }
 
     loadCatalog();
