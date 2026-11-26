@@ -3,7 +3,8 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { DatabaseSync } = require("node:sqlite");
 
-const DATA_DIR = path.join(__dirname, "..", "data");
+// DATA_DIR configurable para poder probar sin tocar las bases de producción
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, "..", "data");
 const TENANTS_DIR = path.join(DATA_DIR, "tenants");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });

@@ -300,8 +300,15 @@ function App() {
     }
   };
 
-  const handleLogoutTenant = () => {
+  const handleLogoutTenant = async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch (e) {
+      // Si el servidor no responde igual cerramos la sesión local
+    }
     localStorage.removeItem("auraflow_pos_token");
+    setActiveTab("pos");
+    setAuthMode("login");
     setIsAuthenticated(false);
     setTenant(null);
     setUser(null);
@@ -2738,130 +2745,6 @@ function App() {
       )}
 
       {/* ---------------------------------------------------- */}
-      {/* SAAS MULTI-TENANT AUTH & REGISTRATION MODAL */}
-      {/* ---------------------------------------------------- */}
-      {showAuthModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
-            {/* Modal Header */}
-            <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-slate-950">
-              <div className="flex items-center gap-2">
-                <span className="text-xl">🚀</span>
-                <div>
-                  <h3 className="font-bold text-sm text-white">
-                    {authMode === "register" ? "Crear Nuevo Negocio (Base de Datos Propia)" : "Iniciar Sesión en Tu Comercio"}
-                  </h3>
-                  <p className="text-[11px] text-slate-400">AuraFlow POS Multi-Tenant SaaS</p>
-                </div>
-              </div>
-              <button onClick={() => setShowAuthModal(false)} className="text-slate-400 hover:text-white">✕</button>
-            </div>
-
-            {/* Tabs switcher: Iniciar Sesión / Registrar Negocio */}
-            <div className="flex border-b border-slate-800 bg-slate-900/60 text-xs">
-              <button
-                type="button"
-                onClick={() => setAuthMode("register")}
-                className={`flex-1 py-3 font-bold border-b-2 transition ${authMode === "register" ? "border-indigo-500 text-indigo-400 bg-indigo-500/10" : "border-transparent text-slate-400 hover:text-white"}`}
-              >
-                ✨ Registrar Nuevo Negocio
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthMode("login")}
-                className={`flex-1 py-3 font-bold border-b-2 transition ${authMode === "login" ? "border-indigo-500 text-indigo-400 bg-indigo-500/10" : "border-transparent text-slate-400 hover:text-white"}`}
-              >
-                🔐 Iniciar Sesión
-              </button>
-            </div>
-
-            {/* Form */}
-            {authMode === "register" ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const fd = new FormData(e.target);
-                  handleRegisterTenant({
-                    business_name: fd.get("business_name"),
-                    business_type: fd.get("business_type"),
-                    email: fd.get("email"),
-                    password: fd.get("password")
-                  });
-                }}
-                className="p-5 space-y-3.5 text-xs"
-              >
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Nombre de tu Negocio / Comercio:</label>
-                  <input required name="business_name" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" placeholder="Ej: Mini Súper El Ahorro / Pizzería Roma" />
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Rubro / Tipo de Comercio:</label>
-                  <select name="business_type" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white">
-                    <option value="supermarket">🛒 Supermercado / Mini-Súper / Abarrotes</option>
-                    <option value="restaurant">🍽️ Restaurante / Cafetería / Bar</option>
-                    <option value="retail">👗 Tienda Retail / Ropa / Zapatería</option>
-                    <option value="services">🔧 Taller / Servicios / Reparaciones</option>
-                  </select>
-                  <p className="text-[10px] text-slate-500 mt-1">El sistema adaptará automáticamente el plano de mesas, escáner y catálogo inicial.</p>
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Correo Electrónico del Administrador:</label>
-                  <input required type="email" name="email" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" placeholder="admin@minegocio.com" />
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Contraseña:</label>
-                  <input required type="password" name="password" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" placeholder="••••••••" />
-                </div>
-
-                <div className="p-3 bg-indigo-950/30 border border-indigo-500/20 rounded-xl text-[11px] text-indigo-300">
-                  🔒 <b>Aislamiento Total:</b> Se creará un archivo de base de datos único exclusivo para tu local en el servidor con tu inventario y ventas protegidas.
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full py-3 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white font-bold rounded-xl shadow-lg shadow-indigo-500/20 text-xs transition"
-                >
-                  🚀 CREAR MI NEGOCIO Y BASE DE DATOS
-                </button>
-              </form>
-            ) : (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const fd = new FormData(e.target);
-                  handleLoginTenant({
-                    email: fd.get("email"),
-                    password: fd.get("password")
-                  });
-                }}
-                className="p-5 space-y-4 text-xs"
-              >
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Correo Electrónico:</label>
-                  <input required type="email" name="email" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" placeholder="admin@minegocio.com" />
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1">Contraseña:</label>
-                  <input required type="password" name="password" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" placeholder="••••••••" />
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg shadow-indigo-600/20 text-xs transition"
-                >
-                  ENTRAR A MI COMERCIO
-                </button>
-              </form>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ---------------------------------------------------- */}
       {/* CAMERA BARCODE SCANNER MODAL */}
       {/* ---------------------------------------------------- */}
       {showScannerModal && (
@@ -2972,5 +2855,38 @@ function App() {
   );
 }
 
+// Error boundary: evita que un error de render deje la pantalla en blanco
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  componentDidCatch(error, info) {
+    console.error("UI error capturado por ErrorBoundary:", error, info);
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div role="alert" className="h-full flex items-center justify-center bg-slate-950 text-slate-100 p-6">
+          <div className="max-w-md w-full bg-slate-900 border border-rose-500/40 rounded-2xl p-6 text-center">
+            <div className="text-4xl mb-2">⚠️</div>
+            <h1 className="text-lg font-bold mb-1">Algo salió mal en la pantalla</h1>
+            <p className="text-sm text-slate-300 mb-4">Tus datos están guardados en el servidor. Puedes reintentar o recargar la aplicación.</p>
+            <pre className="text-xs text-rose-300 bg-slate-950 rounded-lg p-2 mb-4 overflow-auto max-h-32 text-left">{String(this.state.error?.message || this.state.error)}</pre>
+            <div className="flex gap-2 justify-center">
+              <button onClick={() => this.setState({ error: null })} className="px-4 py-2 bg-slate-800 rounded-xl text-sm font-semibold">Reintentar</button>
+              <button onClick={() => window.location.reload()} className="px-4 py-2 bg-indigo-600 rounded-xl text-sm font-bold">Recargar</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(<App />);
+root.render(<ErrorBoundary><App /></ErrorBoundary>);
