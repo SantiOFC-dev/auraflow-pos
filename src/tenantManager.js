@@ -1,4 +1,7 @@
 "use strict";
+// FASE 2.1: Zona horaria America/Costa_Rica antes de abrir las DBs
+process.env.TZ = process.env.TZ || "America/Costa_Rica";
+
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
@@ -99,6 +102,84 @@ function getTenantDb(tenantId) {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+
+  // FASE 2: Migraciones automáticas seguras para bases de datos existentes
+  try {
+    // 1. Tabla de contadores atómicos
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS counters (
+        doc_type TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        terminal TEXT NOT NULL,
+        last_value INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (doc_type, branch, terminal)
+      );
+    `);
+
+    // 2. Columnas en products (cabys_code)
+    const prodCols = db.prepare("PRAGMA table_info(products)").all().map(c => c.name);
+    if (!prodCols.includes("cabys_code")) {
+      db.exec("ALTER TABLE products ADD COLUMN cabys_code TEXT;");
+    }
+
+    // 3. Columnas en orders
+    const orderCols = db.prepare("PRAGMA table_info(orders)").all().map(c => c.name);
+    if (!orderCols.includes("terminal_id")) {
+      db.exec("ALTER TABLE orders ADD COLUMN terminal_id TEXT;");
+    }
+    if (!orderCols.includes("discount_amount")) {
+      db.exec("ALTER TABLE orders ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0;");
+    }
+
+    // 4. Columnas en order_items
+    const itemCols = db.prepare("PRAGMA table_info(order_items)").all().map(c => c.name);
+    if (!itemCols.includes("discount_amount")) {
+      db.exec("ALTER TABLE order_items ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0;");
+    }
+    if (!itemCols.includes("sent_to_kitchen_at")) {
+      db.exec("ALTER TABLE order_items ADD COLUMN sent_to_kitchen_at TEXT;");
+    }
+
+    // 5. Columnas en sales
+    const saleCols = db.prepare("PRAGMA table_info(sales)").all().map(c => c.name);
+    if (!saleCols.includes("terminal_id")) {
+      db.exec("ALTER TABLE sales ADD COLUMN terminal_id TEXT;");
+    }
+    if (!saleCols.includes("discount_amount")) {
+      db.exec("ALTER TABLE sales ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0;");
+    }
+    if (!saleCols.includes("is_voided")) {
+      db.exec("ALTER TABLE sales ADD COLUMN is_voided INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!saleCols.includes("voided_at")) {
+      db.exec("ALTER TABLE sales ADD COLUMN voided_at TEXT;");
+    }
+    if (!saleCols.includes("void_reason")) {
+      db.exec("ALTER TABLE sales ADD COLUMN void_reason TEXT;");
+    }
+    if (!saleCols.includes("void_clave")) {
+      db.exec("ALTER TABLE sales ADD COLUMN void_clave TEXT;");
+    }
+    if (!saleCols.includes("void_consecutive")) {
+      db.exec("ALTER TABLE sales ADD COLUMN void_consecutive TEXT;");
+    }
+
+    // Asegurar que los productos existentes en el catálogo tengan CABYS válido por defecto si es nulo
+    db.exec(`
+      UPDATE products
+      SET cabys_code = CASE
+        WHEN business_type = 'supermarket' THEN '2111101009900'
+        WHEN business_type = 'restaurant' THEN '6331000000000'
+        WHEN business_type = 'retail' THEN '2823000000000'
+        WHEN business_type = 'services' THEN '8714100000000'
+        ELSE '2111101009900'
+      END
+      WHERE cabys_code IS NULL OR cabys_code = '';
+    `);
+  } catch (migErr) {
+    console.warn("Aviso en migración de tenant DB:", migErr.message);
+  }
+
   tenantConnections.set(tenantId, db);
   return db;
 }
@@ -145,44 +226,44 @@ function seedTenantCatalog(db, businessType) {
 
   const productsByType = {
     supermarket: [
-      { barcode: "74410012001", sku: "ARR-001", name: "Arroz Grano Entero 1.8kg", cat: "Abarrotes y Granos", price: 1850, tax: 1, unit: "un", stock: 100 },
-      { barcode: "74410012002", sku: "FRI-002", name: "Frijoles Negros 800g", cat: "Abarrotes y Granos", price: 1350, tax: 1, unit: "un", stock: 80 },
-      { barcode: "74410012004", sku: "LEC-004", name: "Leche Semidescremada 1L", cat: "Lácteos y Quesos", price: 1050, tax: 1, unit: "un", stock: 120 },
-      { barcode: "74410012006", sku: "QUE-006", name: "Queso Fresco Artesanal (x Kg)", cat: "Lácteos y Quesos", price: 4800, tax: 1, unit: "kg", stock: 25.0 },
-      { barcode: "74410012007", sku: "BEB-007", name: "Coca Cola Sabor Original 2.5L", cat: "Bebidas y Refrescos", price: 2100, tax: 13, unit: "un", stock: 60 },
-      { barcode: "74410012010", sku: "FRU-010", name: "Tomate Manzano Fresco (x Kg)", cat: "Frutas y Verduras (Peso)", price: 1200, tax: 1, unit: "kg", stock: 40.0 },
-      { barcode: "74410012011", sku: "FRU-011", name: "Papas Lavadas (x Kg)", cat: "Frutas y Verduras (Peso)", price: 1100, tax: 1, unit: "kg", stock: 50.0 }
+      { barcode: "74410012001", sku: "ARR-001", name: "Arroz Grano Entero 1.8kg", cat: "Abarrotes y Granos", price: 1850, tax: 1, unit: "un", stock: 100, cabys: "2111101009900" },
+      { barcode: "74410012002", sku: "FRI-002", name: "Frijoles Negros 800g", cat: "Abarrotes y Granos", price: 1350, tax: 1, unit: "un", stock: 80, cabys: "2111201009900" },
+      { barcode: "74410012004", sku: "LEC-004", name: "Leche Semidescremada 1L", cat: "Lácteos y Quesos", price: 1050, tax: 1, unit: "un", stock: 120, cabys: "2211000000000" },
+      { barcode: "74410012006", sku: "QUE-006", name: "Queso Fresco Artesanal (x Kg)", cat: "Lácteos y Quesos", price: 4800, tax: 1, unit: "kg", stock: 25.0, cabys: "2212000000000" },
+      { barcode: "74410012007", sku: "BEB-007", name: "Coca Cola Sabor Original 2.5L", cat: "Bebidas y Refrescos", price: 2100, tax: 13, unit: "un", stock: 60, cabys: "2449000000000" },
+      { barcode: "74410012010", sku: "FRU-010", name: "Tomate Manzano Fresco (x Kg)", cat: "Frutas y Verduras (Peso)", price: 1200, tax: 1, unit: "kg", stock: 40.0, cabys: "0121100000000" },
+      { barcode: "74410012011", sku: "FRU-011", name: "Papas Lavadas (x Kg)", cat: "Frutas y Verduras (Peso)", price: 1100, tax: 1, unit: "kg", stock: 50.0, cabys: "0121200000000" }
     ],
     restaurant: [
-      { barcode: "RES-001", sku: "ENT-001", name: "Ceviche Mixto con Patacones", cat: "Entradas y Aperitivos", price: 4800, tax: 13, unit: "un", stock: 999 },
-      { barcode: "RES-002", sku: "HAM-002", name: "Hamburguesa Artesanal con Bacon", cat: "Hamburguesas y Sandwiches", price: 5500, tax: 13, unit: "un", stock: 999 },
-      { barcode: "RES-003", sku: "PIZ-003", name: "Pizza Margarita Artesanal", cat: "Pizzas Artesanales", price: 6900, tax: 13, unit: "un", stock: 999 },
-      { barcode: "RES-004", sku: "PLA-004", name: "Casado Tradicional con Carne", cat: "Platos Fuertes", price: 4200, tax: 13, unit: "un", stock: 999 },
-      { barcode: "RES-005", sku: "BEB-005", name: "Cerveza Imperial Silver 350ml", cat: "Bebidas y Cervezas", price: 1800, tax: 13, unit: "un", stock: 150 },
-      { barcode: "RES-006", sku: "CAF-006", name: "Café Americano Tarrazú", cat: "Cafetería y Postres", price: 1500, tax: 13, unit: "un", stock: 999 }
+      { barcode: "RES-001", sku: "ENT-001", name: "Ceviche Mixto con Patacones", cat: "Entradas y Aperitivos", price: 4800, tax: 13, unit: "un", stock: 999, cabys: "6331000000000" },
+      { barcode: "RES-002", sku: "HAM-002", name: "Hamburguesa Artesanal con Bacon", cat: "Hamburguesas y Sandwiches", price: 5500, tax: 13, unit: "un", stock: 999, cabys: "6331000000000" },
+      { barcode: "RES-003", sku: "PIZ-003", name: "Pizza Margarita Artesanal", cat: "Pizzas Artesanales", price: 6900, tax: 13, unit: "un", stock: 999, cabys: "6331000000000" },
+      { barcode: "RES-004", sku: "PLA-004", name: "Casado Tradicional con Carne", cat: "Platos Fuertes", price: 4200, tax: 13, unit: "un", stock: 999, cabys: "6331000000000" },
+      { barcode: "RES-005", sku: "BEB-005", name: "Cerveza Imperial Silver 350ml", cat: "Bebidas y Cervezas", price: 1800, tax: 13, unit: "un", stock: 150, cabys: "2449000000000" },
+      { barcode: "RES-006", sku: "CAF-006", name: "Café Americano Tarrazú", cat: "Cafetería y Postres", price: 1500, tax: 13, unit: "un", stock: 999, cabys: "6331000000000" }
     ],
     retail: [
-      { barcode: "RET-001", sku: "CAM-001", name: "Camisa Polo de Algodón (M/L)", cat: "Ropa Masculina", price: 18500, tax: 13, unit: "un", stock: 30 },
-      { barcode: "RET-002", sku: "JEAN-002", name: "Pantalón Denim Jeans Slim Fit", cat: "Ropa Masculina", price: 24900, tax: 13, unit: "un", stock: 25 },
-      { barcode: "RET-003", sku: "VES-003", name: "Vestido Casual de Temporada", cat: "Ropa Femenina", price: 22000, tax: 13, unit: "un", stock: 15 },
-      { barcode: "RET-004", sku: "ZAP-004", name: "Tenis Deportivas Urban", cat: "Calzado y Zapatos", price: 34500, tax: 13, unit: "un", stock: 20 }
+      { barcode: "RET-001", sku: "CAM-001", name: "Camisa Polo de Algodón (M/L)", cat: "Ropa Masculina", price: 18500, tax: 13, unit: "un", stock: 30, cabys: "2823000000000" },
+      { barcode: "RET-002", sku: "JEAN-002", name: "Pantalón Denim Jeans Slim Fit", cat: "Ropa Masculina", price: 24900, tax: 13, unit: "un", stock: 25, cabys: "2823000000000" },
+      { barcode: "RET-003", sku: "VES-003", name: "Vestido Casual de Temporada", cat: "Ropa Femenina", price: 22000, tax: 13, unit: "un", stock: 15, cabys: "2823000000000" },
+      { barcode: "RET-004", sku: "ZAP-004", name: "Tenis Deportivas Urban", cat: "Calzado y Zapatos", price: 34500, tax: 13, unit: "un", stock: 20, cabys: "2921000000000" }
     ],
     services: [
-      { barcode: "SRV-001", sku: "MAN-001", name: "Diagnóstico y Revisión General", cat: "Mano de Obra y Revisión", price: 15000, tax: 13, unit: "serv", stock: 999 },
-      { barcode: "SRV-002", sku: "MAN-002", name: "Servicio de Mantenimiento Preventivo", cat: "Mantenimiento Preventivo", price: 20000, tax: 13, unit: "serv", stock: 999 },
-      { barcode: "SRV-003", sku: "REP-003", name: "Aceite Sintético Multigrado Galón", cat: "Repuestos y Accesorios", price: 28000, tax: 13, unit: "un", stock: 20 }
+      { barcode: "SRV-001", sku: "MAN-001", name: "Diagnóstico y Revisión General", cat: "Mano de Obra y Revisión", price: 15000, tax: 13, unit: "serv", stock: 999, cabys: "8714100000000" },
+      { barcode: "SRV-002", sku: "MAN-002", name: "Servicio de Mantenimiento Preventivo", cat: "Mantenimiento Preventivo", price: 20000, tax: 13, unit: "serv", stock: 999, cabys: "8714100000000" },
+      { barcode: "SRV-003", sku: "REP-003", name: "Aceite Sintético Multigrado Galón", cat: "Repuestos y Accesorios", price: 28000, tax: 13, unit: "un", stock: 20, cabys: "3338000000000" }
     ]
   };
 
   const prods = productsByType[businessType] || productsByType.supermarket;
   const prodStmt = db.prepare(`
-    INSERT INTO products (barcode, sku, name, category_id, price, tax_rate, unit, stock, business_type)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO products (barcode, sku, name, category_id, price, tax_rate, unit, stock, business_type, cabys_code)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   for (const p of prods) {
     const cid = catMap[p.cat] || null;
-    prodStmt.run(p.barcode, p.sku, p.name, cid, p.price, p.tax, p.unit, p.stock, businessType);
+    prodStmt.run(p.barcode, p.sku, p.name, cid, p.price, p.tax, p.unit, p.stock, businessType, p.cabys);
   }
 }
 
@@ -361,6 +442,7 @@ function provisionNewTenantDb(tenantId, businessName, businessType, adminName = 
       change_amount REAL NOT NULL DEFAULT 0,
       subtotal REAL NOT NULL DEFAULT 0,
       discount REAL NOT NULL DEFAULT 0,
+      discount_amount REAL NOT NULL DEFAULT 0,
       tax REAL NOT NULL DEFAULT 0,
       service_charge REAL NOT NULL DEFAULT 0,
       total REAL NOT NULL DEFAULT 0,

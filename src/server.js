@@ -1,4 +1,7 @@
 "use strict";
+// FASE 2.1: Zona horaria America/Costa_Rica
+process.env.TZ = process.env.TZ || "America/Costa_Rica";
+
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
@@ -18,7 +21,15 @@ const {
   verifySecret,
   hashSecretSync
 } = require("./security");
-const { processAiCashierPrompt, recalculateOrderTotals, findProduct } = require("./gemini");
+const {
+  HACIENDA_TAX_CODES,
+  getTaxRateCode,
+  round2,
+  isValidCabys,
+  calculateLineAmounts,
+  recalculateOrderTotals
+} = require("./taxCalculator");
+const { processAiCashierPrompt, findProduct } = require("./gemini");
 const { emitirDocumentoHacienda } = require("./haciendaIntegration");
 
 // Initialize Master Multi-Tenant DB
@@ -446,7 +457,8 @@ app.get("/api/categories", (req, res) => {
 });
 
 app.get("/api/products", (req, res) => {
-  const { category_id, search, business_type } = req.query;
+  const { category_id, search, q, business_type, limit, offset, page } = req.query;
+  const searchTerm = search || q;
   let query = "SELECT p.*, c.name as category_name FROM products p LEFT JOIN categories c ON p.category_id = c.id WHERE p.active = 1";
   const params = [];
 
@@ -460,13 +472,21 @@ app.get("/api/products", (req, res) => {
     params.push(business_type);
   }
 
-  if (search) {
-    const s = `%${search.toLowerCase()}%`;
+  if (searchTerm) {
+    const s = `%${searchTerm.toLowerCase()}%`;
     query += " AND (LOWER(p.name) LIKE ? OR p.barcode LIKE ? OR LOWER(p.sku) LIKE ?)";
     params.push(s, s, s);
   }
 
   query += " ORDER BY p.name ASC";
+
+  if (limit) {
+    const l = Math.max(1, parseInt(limit, 10) || 50);
+    const o = page ? (Math.max(1, parseInt(page, 10)) - 1) * l : (parseInt(offset, 10) || 0);
+    query += " LIMIT ? OFFSET ?";
+    params.push(l, o);
+  }
+
   const products = req.db.prepare(query).all(...params);
   res.json({ products });
 });
@@ -474,6 +494,11 @@ app.get("/api/products", (req, res) => {
 app.post("/api/products", requireRole("admin"), (req, res) => {
   const { barcode, sku, name, description, category_id, price, cost = 0, tax_rate = 13, unit = "un", stock = 100, business_type = "all", image_url = "", cabys_code = null } = req.body;
   if (!name || price === undefined) return res.status(400).json({ error: "Nombre y precio son requeridos" });
+  if (Number(price) < 0) return res.status(400).json({ error: "El precio no puede ser negativo" });
+
+  if (cabys_code && !isValidCabys(cabys_code)) {
+    return res.status(400).json({ error: "El código CABYS debe contener exactamente 13 dígitos numéricos" });
+  }
 
   const finalBarcode = barcode || `PRD-${Date.now().toString().slice(-6)}`;
   try {
@@ -492,6 +517,14 @@ app.post("/api/products", requireRole("admin"), (req, res) => {
 app.put("/api/products/:id", requireRole("admin"), (req, res) => {
   const id = req.params.id;
   const { barcode, sku, name, description, category_id, price, cost, tax_rate, unit, stock, business_type, image_url, cabys_code } = req.body;
+
+  if (price !== undefined && Number(price) < 0) {
+    return res.status(400).json({ error: "El precio no puede ser negativo" });
+  }
+
+  if (cabys_code !== undefined && cabys_code !== null && cabys_code !== "" && !isValidCabys(cabys_code)) {
+    return res.status(400).json({ error: "El código CABYS debe contener exactamente 13 dígitos numéricos" });
+  }
 
   req.db.prepare(`
     UPDATE products
@@ -540,20 +573,65 @@ app.get("/api/tables", (req, res) => {
 // ----------------------------------------------------
 // ORDERS & CART OPERATIONS (PER TENANT)
 // ----------------------------------------------------
-function getOrCreateActiveOrder(db, userId, userName, orderType = "pos", tableId = null) {
+/**
+ * Consecutivos atómicos por tipo de documento según normativa DGT Costa Rica (FASE 2.2)
+ */
+function getNextConsecutive(db, docType = "04", branch = "001", terminal = "00001") {
+  const b = String(branch || "001").padStart(3, "0");
+  const t = String(terminal || "00001").padStart(5, "0");
+  const dt = String(docType || "04").padStart(2, "0");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS counters (
+      doc_type TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      terminal TEXT NOT NULL,
+      last_value INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (doc_type, branch, terminal)
+    );
+  `);
+
+  const countRow = db.prepare("SELECT COUNT(*) as c FROM counters WHERE doc_type = ? AND branch = ? AND terminal = ?").get(dt, b, t);
+  if (!countRow || countRow.c === 0) {
+    const existingSales = db.prepare("SELECT COUNT(*) as c FROM sales WHERE doc_type = ?").get(dt);
+    db.prepare(`
+      INSERT OR IGNORE INTO counters (doc_type, branch, terminal, last_value)
+      VALUES (?, ?, ?, ?)
+    `).run(dt, b, t, existingSales ? existingSales.c : 0);
+  }
+
+  const res = db.prepare(`
+    INSERT INTO counters (doc_type, branch, terminal, last_value)
+    VALUES (?, ?, ?, 1)
+    ON CONFLICT(doc_type, branch, terminal)
+    DO UPDATE SET last_value = counters.last_value + 1
+    RETURNING last_value
+  `).get(dt, b, t);
+
+  return res.last_value;
+}
+
+function getOrCreateActiveOrder(db, userId, userName, orderType = "pos", tableId = null, terminalId = null) {
   let order;
   if (tableId) {
     order = db.prepare("SELECT * FROM orders WHERE table_id = ? AND status = 'pending' LIMIT 1").get(tableId);
   } else {
-    order = db.prepare("SELECT * FROM orders WHERE status = 'pending' AND table_id IS NULL AND order_type = ? ORDER BY id DESC LIMIT 1").get(orderType);
+    order = db.prepare(`
+      SELECT * FROM orders
+      WHERE status = 'pending'
+        AND table_id IS NULL
+        AND order_type = ?
+        AND (terminal_id = ? OR (? IS NULL AND terminal_id IS NULL))
+      ORDER BY id DESC LIMIT 1
+    `).get(orderType, terminalId ?? null, terminalId ?? null);
   }
 
   if (!order) {
     const shift = db.prepare("SELECT id FROM cash_shifts WHERE status = 'abierta' LIMIT 1").get();
     const ins = db.prepare(`
-      INSERT INTO orders (shift_id, user_id, user_name, order_type, table_id, customer_name, status)
-      VALUES (?, ?, ?, ?, ?, 'Cliente Contado', 'pending')
-    `).run(shift ? shift.id : null, userId, userName, orderType, tableId);
+      INSERT INTO orders (shift_id, user_id, user_name, order_type, table_id, terminal_id, customer_name, status)
+      VALUES (?, ?, ?, ?, ?, ?, 'Cliente Contado', 'pending')
+    `).run(shift ? shift.id : null, userId, userName, orderType, tableId ?? null, terminalId ?? null);
 
     if (tableId) {
       db.prepare("UPDATE tables SET status = 'ocupada', current_order_id = ? WHERE id = ?").run(ins.lastInsertRowid, tableId);
@@ -565,9 +643,25 @@ function getOrCreateActiveOrder(db, userId, userName, orderType = "pos", tableId
   return order;
 }
 
+// Generación local de códigos QR con la biblioteca qrcode (FASE 4.11)
+app.get("/api/public/qr", async (req, res) => {
+  try {
+    const text = req.query.text || req.query.url;
+    if (!text) return res.status(400).send("Falta parámetro text o url");
+    const qrcode = require("qrcode");
+    const buf = await qrcode.toBuffer(String(text), { margin: 1, width: 260 });
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.send(buf);
+  } catch (err) {
+    res.status(500).send("Error generando QR: " + err.message);
+  }
+});
+
 app.get("/api/orders/current", (req, res) => {
-  const { table_id, order_type = "pos" } = req.query;
-  const order = getOrCreateActiveOrder(req.db, req.user.id, req.user.name, order_type, table_id ? Number(table_id) : null);
+  const { table_id, order_type = "pos", terminal_id } = req.query;
+  const terminalId = terminal_id || req.headers["x-terminal-id"] || null;
+  const order = getOrCreateActiveOrder(req.db, req.user.id, req.user.name, order_type, table_id ? Number(table_id) : null, terminalId);
   const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC").all(order.id);
   res.json({ order, items });
 });
@@ -717,7 +811,7 @@ app.post("/api/orders/clear", requireRole("admin", "cashier", "waiter"), (req, r
 });
 
 // ----------------------------------------------------
-// CHECKOUT & EMISIÓN DE FACTURA/TIQUETE HACIENDA
+// CHECKOUT & EMISIÓN DE FACTURA/TIQUETE HACIENDA (FASE 2)
 // ----------------------------------------------------
 app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, res) => {
   try {
@@ -726,7 +820,8 @@ app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, re
       doc_type = "04",
       payment_method = "01",
       amount_paid = 0,
-      customer = {}
+      customer = {},
+      terminal_id
     } = req.body;
 
     const config = getTenantConfig(req.db);
@@ -738,7 +833,12 @@ app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, re
       return res.status(409).json({ error: "Esta orden ya fue cobrada y pagada anteriormente." });
     }
 
-    const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(order_id);
+    const items = req.db.prepare(`
+      SELECT oi.*, p.cabys_code
+      FROM order_items oi
+      LEFT JOIN products p ON oi.product_id = p.id
+      WHERE oi.order_id = ?
+    `).all(order_id);
     if (items.length === 0) return res.status(400).json({ error: "La orden no tiene productos" });
 
     // FASE 2.3: Para efectivo valida amount_paid >= total
@@ -747,19 +847,43 @@ app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, re
       return res.status(400).json({ error: `El monto entregado en efectivo (₡${paidAmount}) es menor al total de la orden (₡${order.total}).` });
     }
 
-    // FASE 2.3: Exige turno abierto (400 si no hay)
+    // FASE 2.3 & 2.11: Exige turno abierto (400 si no hay)
     const openShift = req.db.prepare("SELECT id FROM cash_shifts WHERE status = 'abierta' ORDER BY id DESC LIMIT 1").get();
     if (!openShift) {
       return res.status(400).json({ error: "No se puede cobrar sin un turno de caja abierto. Por favor abre caja primero." });
     }
 
+    // FASE 2.4: Validación de código CABYS de 13 dígitos para comprobantes electrónicos
+    if (doc_type === "01" || doc_type === "04") {
+      for (const it of items) {
+        const prod = req.db.prepare("SELECT cabys_code, name FROM products WHERE id = ?").get(it.product_id);
+        if (!prod || !isValidCabys(prod.cabys_code)) {
+          return res.status(400).json({
+            error: `El producto "${it.product_name}" no tiene un código CABYS válido de 13 dígitos. Requerido para factura electrónica.`
+          });
+        }
+      }
+    }
+
     const finalCustName = customer.name || order.customer_name || "Cliente Contado";
     const finalCustId = customer.id_number || order.customer_id || "";
     const finalCustEmail = customer.email || order.customer_email || "";
+    const terminalId = terminal_id || req.headers["x-terminal-id"] || order.terminal_id || "00001";
 
-    const consecutiveSeq = req.db.prepare("SELECT COUNT(*) + 1 as c FROM sales").get().c;
+    // FASE 2.2: Consecutivo atómico dentro de transacción
+    req.db.exec("BEGIN IMMEDIATE");
+    let consecutiveSeq;
+    try {
+      consecutiveSeq = getNextConsecutive(req.db, doc_type, "001", terminalId);
+      req.db.exec("COMMIT");
+    } catch (cErr) {
+      req.db.exec("ROLLBACK");
+      throw cErr;
+    }
+
     const change = Math.max(0, paidAmount - order.total);
 
+    // Emisión con facturador o fallback seguro local
     const invoiceResult = await emitirDocumentoHacienda({
       haciendaApiUrl: HACIENDA_API_URL,
       docType: doc_type,
@@ -779,51 +903,65 @@ app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, re
         total: order.total
       },
       businessConfig: config,
-      consecutiveSeq
+      consecutiveSeq,
+      branch: "001",
+      terminal: terminalId
     });
 
-    const saleIns = req.db.prepare(`
-      INSERT INTO sales (order_id, shift_id, user_id, consecutive, clave, doc_type, hacienda_status,
-                         customer_name, customer_id, customer_email, payment_method, amount_paid, change_amount,
-                         subtotal, discount, tax, service_charge, total, invoice_ref_id, raw_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      order_id,
-      openShift.id,
-      req.user.id,
-      invoiceResult.consecutive,
-      invoiceResult.clave,
-      doc_type,
-      invoiceResult.status,
-      finalCustName,
-      finalCustId,
-      finalCustEmail,
-      payment_method,
-      paidAmount,
-      change,
-      order.subtotal,
-      order.discount,
-      order.tax,
-      order.service_charge,
-      order.total,
-      invoiceResult.invoiceId || null,
-      JSON.stringify(invoiceResult)
-    );
+    // FASE 2.3: Transacción atómica: registrar sale, descontar stock, asociar turno y marcar orden pagada
+    req.db.exec("BEGIN IMMEDIATE");
+    let saleId;
+    try {
+      const saleIns = req.db.prepare(`
+        INSERT INTO sales (order_id, shift_id, user_id, consecutive, clave, doc_type, hacienda_status,
+                           customer_name, customer_id, customer_email, payment_method, amount_paid, change_amount,
+                           subtotal, discount, discount_amount, tax, service_charge, total, invoice_ref_id, terminal_id, raw_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        order_id,
+        openShift.id,
+        req.user.id,
+        invoiceResult.consecutive,
+        invoiceResult.clave ?? null,
+        doc_type,
+        invoiceResult.status,
+        finalCustName,
+        finalCustId,
+        finalCustEmail,
+        payment_method,
+        paidAmount,
+        change,
+        order.subtotal,
+        order.discount,
+        order.discount_amount || 0,
+        order.tax,
+        order.service_charge,
+        order.total,
+        invoiceResult.invoiceId ?? null,
+        terminalId,
+        JSON.stringify(invoiceResult)
+      );
 
-    const saleId = Number(saleIns.lastInsertRowid);
+      saleId = Number(saleIns.lastInsertRowid);
 
-    for (const it of items) {
-      req.db.prepare(`
-        UPDATE products
-        SET stock = MAX(0, stock - ?)
-        WHERE id = ? AND track_stock = 1
-      `).run(it.quantity, it.product_id);
-    }
+      for (const it of items) {
+        req.db.prepare(`
+          UPDATE products
+          SET stock = MAX(0, stock - ?)
+          WHERE id = ? AND track_stock = 1
+        `).run(it.quantity, it.product_id);
+      }
 
-    req.db.prepare("UPDATE orders SET status = 'paid', shift_id = ? WHERE id = ?").run(openShift.id, order_id);
+      req.db.prepare("UPDATE orders SET status = 'paid', shift_id = ? WHERE id = ?").run(openShift.id, order_id);
 
-    if (order.table_id) {
-      req.db.prepare("UPDATE tables SET status = 'libre', current_order_id = NULL WHERE id = ?").run(order.table_id);
+      if (order.table_id) {
+        req.db.prepare("UPDATE tables SET status = 'libre', current_order_id = NULL WHERE id = ?").run(order.table_id);
+      }
+
+      req.db.exec("COMMIT");
+    } catch (dbErr) {
+      req.db.exec("ROLLBACK");
+      throw dbErr;
     }
 
     const sale = req.db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId);
@@ -837,6 +975,128 @@ app.post("/api/orders/checkout", requireRole("admin", "cashier"), async (req, re
     });
   } catch (err) {
     console.error("Checkout Error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ----------------------------------------------------
+// ANULACIÓN DE VENTA / NOTA DE CRÉDITO 03 (FASE 2.6)
+// ----------------------------------------------------
+app.post("/api/sales/:id/void", requireRole("admin"), async (req, res) => {
+  try {
+    const saleId = Number(req.params.id);
+    const { reason = "Anulación de venta por Nota de Crédito" } = req.body;
+
+    const sale = req.db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId);
+    if (!sale) return res.status(404).json({ error: "Venta no encontrada" });
+
+    if (sale.is_voided) {
+      return res.status(409).json({ error: "Esta venta ya fue anulada previamente." });
+    }
+
+    const config = getTenantConfig(req.db);
+    const items = req.db.prepare(`
+      SELECT oi.*, p.cabys_code
+      FROM order_items oi
+      LEFT JOIN products p ON oi.product_id = p.id
+      WHERE oi.order_id = ?
+    `).all(sale.order_id);
+
+    // Consecutivo atómico para Nota de Crédito (tipo 03)
+    req.db.exec("BEGIN IMMEDIATE");
+    let consecutiveSeq;
+    try {
+      consecutiveSeq = getNextConsecutive(req.db, "03", "001", sale.terminal_id || "00001");
+      req.db.exec("COMMIT");
+    } catch (cErr) {
+      req.db.exec("ROLLBACK");
+      throw cErr;
+    }
+
+    let ncResult = null;
+    if (sale.clave) {
+      ncResult = await emitirDocumentoHacienda({
+        haciendaApiUrl: HACIENDA_API_URL,
+        docType: "03",
+        customer: {
+          name: sale.customer_name,
+          id_number: sale.customer_id,
+          email: sale.customer_email
+        },
+        paymentMethod: sale.payment_method,
+        items,
+        totals: {
+          subtotal: sale.subtotal,
+          discount: sale.discount,
+          tax: sale.tax,
+          serviceCharge: sale.service_charge,
+          total: sale.total
+        },
+        businessConfig: config,
+        consecutiveSeq,
+        branch: "001",
+        terminal: sale.terminal_id || "00001",
+        reference: {
+          docType: sale.doc_type,
+          clave: sale.clave,
+          date: sale.created_at,
+          code: "01",
+          reason
+        }
+      });
+    } else {
+      const ncConsec = `NC-${String(consecutiveSeq).padStart(8, "0")}`;
+      ncResult = {
+        success: true,
+        docType: "03",
+        docTypeName: "Nota de Crédito Interna",
+        consecutive: ncConsec,
+        clave: null,
+        status: "anulado_local"
+      };
+    }
+
+    // Transacción: devolver stock y marcar venta anulada
+    req.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const it of items) {
+        req.db.prepare(`
+          UPDATE products
+          SET stock = stock + ?
+          WHERE id = ? AND track_stock = 1
+        `).run(it.quantity, it.product_id);
+      }
+
+      req.db.prepare(`
+        UPDATE sales
+        SET is_voided = 1,
+            voided_at = datetime('now', 'localtime'),
+            void_reason = ?,
+            void_clave = ?,
+            void_consecutive = ?
+        WHERE id = ?
+      `).run(
+        reason,
+        ncResult.clave ?? null,
+        ncResult.consecutive ?? null,
+        saleId
+      );
+
+      req.db.exec("COMMIT");
+    } catch (txErr) {
+      req.db.exec("ROLLBACK");
+      throw txErr;
+    }
+
+    const updatedSale = req.db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId);
+    res.json({
+      ok: true,
+      sale: updatedSale,
+      creditNote: ncResult,
+      message: `Venta anulada con éxito. Nota de Crédito: ${ncResult.consecutive}`
+    });
+  } catch (err) {
+    console.error("Void Error:", err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -907,7 +1167,7 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
   const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(sale.order_id);
   const config = getTenantConfig(req.db);
 
-  const docTypeName = sale.doc_type === "01" ? "FACTURA ELECTRÓNICA" : sale.doc_type === "04" ? "TIQUETE ELECTRÓNICO" : "TICKET DE CAJA";
+  let docTypeName = sale.doc_type === "01" ? "FACTURA ELECTRÓNICA" : sale.doc_type === "04" ? "TIQUETE ELECTRÓNICO" : sale.doc_type === "03" ? "NOTA DE CRÉDITO ELECTRÓNICA" : "TICKET DE CAJA (NO FISCAL)";
   const payMap = { "01": "Efectivo", "02": "Tarjeta Débito/Crédito", "04": "SINPE Móvil", "99": "Mixto" };
 
   let qrImg = "";
@@ -919,6 +1179,13 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
 
   const isLocalSim = sale.hacienda_status === "local_simulado" || sale.doc_type === "00";
   const disclaimer = isLocalSim ? `<div class="text-center bold" style="color: #c00; font-size: 11px; margin: 4px 0;">*** NO VÁLIDO COMO COMPROBANTE ELECTRÓNICO ***</div>` : "";
+  const voidWatermark = sale.is_voided ? `<div class="text-center bold" style="color: #b91c1c; font-size: 13px; border: 2px solid #b91c1c; padding: 4px; margin: 6px 0;">*** COMPROBANTE ANULADO ***<br/><span style="font-size: 10px;">NC: ${escapeHtml(sale.void_consecutive || '03')} - Motivo: ${escapeHtml(sale.void_reason || 'Anulación')}</span></div>` : "";
+
+  // FASE 2.4: Quitar "Autorizado por DGT Hacienda CR" salvo que status sea "aceptado"
+  let footerText = config.receipt_footer || "Gracias por su preferencia";
+  if (sale.hacienda_status !== "aceptado") {
+    footerText = footerText.replace(/Autorizado por DGT Hacienda CR/gi, "").trim();
+  }
 
   const html = `
     <!DOCTYPE html>
@@ -941,6 +1208,7 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
     </head>
     <body>
       <button class="print-btn" onclick="window.print()">🖨️ IMPRIMIR COMPROBANTE</button>
+      ${voidWatermark}
       <div class="text-center bold" style="font-size: 16px;">${escapeHtml(config.business_name)}</div>
       ${config.commercial_name ? `<div class="text-center">${escapeHtml(config.commercial_name)}</div>` : ''}
       <div class="text-center">Cédula: ${escapeHtml(config.id_number)}</div>
@@ -975,7 +1243,7 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
       </table>
       <div class="divider"></div>
       <div class="row"><span>Subtotal:</span><span>₡${Number(sale.subtotal).toLocaleString("es-CR")}</span></div>
-      ${sale.discount > 0 ? `<div class="row"><span>Descuento:</span><span>-₡${Number(sale.discount).toLocaleString("es-CR")}</span></div>` : ''}
+      ${(sale.discount_amount > 0 || sale.discount > 0) ? `<div class="row"><span>Descuento (${sale.discount}%):</span><span>-₡${Number(sale.discount_amount || sale.discount).toLocaleString("es-CR")}</span></div>` : ''}
       <div class="row"><span>IVA:</span><span>₡${Number(sale.tax).toLocaleString("es-CR")}</span></div>
       ${sale.service_charge > 0 ? `<div class="row"><span>10% Servicio Ley:</span><span>₡${Number(sale.service_charge).toLocaleString("es-CR")}</span></div>` : ''}
       <div class="row bold" style="font-size: 15px;"><span>TOTAL:</span><span>₡${Number(sale.total).toLocaleString("es-CR")}</span></div>
@@ -990,9 +1258,11 @@ app.get("/api/sales/:id/receipt-html", async (req, res) => {
           <div style="font-size: 10px;">Consulta electrónica DGT</div>
         </div>
       ` : ''}
-      <div class="text-center" style="white-space: pre-line; font-size: 11px; margin-top: 6px;">
-        ${escapeHtml(config.receipt_footer || 'Gracias por su preferencia')}
-      </div>
+      ${footerText ? `
+        <div class="text-center" style="white-space: pre-line; font-size: 11px; margin-top: 6px;">
+          ${escapeHtml(footerText)}
+        </div>
+      ` : ''}
     </body>
     </html>
   `;
@@ -1009,19 +1279,19 @@ app.get("/api/dashboard/stats", requireRole("admin"), (req, res) => {
     SELECT
       COUNT(*) as total_sales,
       COALESCE(SUM(total), 0) as total_revenue,
-      COALESCE(SUM(tax), 0) as total_tax,
+      COALESCE(SUM(CASE WHEN doc_type != '00' THEN tax ELSE 0 END), 0) as total_tax,
       COALESCE(SUM(CASE WHEN payment_method = '01' THEN total ELSE 0 END), 0) as cash_total,
       COALESCE(SUM(CASE WHEN payment_method = '02' THEN total ELSE 0 END), 0) as card_total,
       COALESCE(SUM(CASE WHEN payment_method = '04' THEN total ELSE 0 END), 0) as sinpe_total
     FROM sales
-    WHERE DATE(created_at) = DATE('now', 'localtime')
+    WHERE DATE(created_at) = DATE('now', 'localtime') AND is_voided = 0
   `).get();
 
   const topProducts = req.db.prepare(`
     SELECT oi.product_name, SUM(oi.quantity) as total_qty, SUM(oi.total) as total_amount
     FROM order_items oi
     JOIN sales s ON oi.order_id = s.order_id
-    WHERE DATE(s.created_at) = DATE('now', 'localtime')
+    WHERE DATE(s.created_at) = DATE('now', 'localtime') AND s.is_voided = 0
     GROUP BY oi.product_name
     ORDER BY total_qty DESC
     LIMIT 5
@@ -1067,7 +1337,7 @@ app.get("/api/public/catalog/:slug", (req, res) => {
 });
 
 // ----------------------------------------------------
-// KITCHEN DISPLAY SYSTEM (KDS) ENDPOINTS
+// KITCHEN DISPLAY SYSTEM (KDS) ENDPOINTS (FASE 4.14)
 // ----------------------------------------------------
 app.get("/api/kds/orders", requireRole("admin", "cashier", "waiter"), (req, res) => {
   try {
@@ -1080,18 +1350,37 @@ app.get("/api/kds/orders", requireRole("admin", "cashier", "waiter"), (req, res)
     `).all();
 
     const ordersWithItems = activeOrders.map(order => {
+      // Solo mostrar ítems que fueron explícitamente enviados a cocina (sent_to_kitchen_at IS NOT NULL)
       const items = req.db.prepare(`
         SELECT oi.*, p.category_id, c.name as category_name
         FROM order_items oi
         LEFT JOIN products p ON oi.product_id = p.id
         LEFT JOIN categories c ON p.category_id = c.id
-        WHERE oi.order_id = ?
+        WHERE oi.order_id = ? AND oi.sent_to_kitchen_at IS NOT NULL
         ORDER BY oi.id ASC
       `).all(order.id);
       return { ...order, items };
     }).filter(o => o.items.length > 0);
 
     res.json({ ok: true, orders: ordersWithItems });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// FASE 4.14: Botón "Enviar a cocina" explícito con timestamp ISO
+app.post("/api/orders/:id/send-to-kitchen", requireRole("admin", "cashier", "waiter"), (req, res) => {
+  try {
+    const orderId = req.params.id;
+    const nowIso = new Date().toISOString();
+    req.db.prepare(`
+      UPDATE order_items
+      SET sent_to_kitchen_at = ?
+      WHERE order_id = ? AND (sent_to_kitchen_at IS NULL OR sent_to_kitchen_at = '')
+    `).run(nowIso, orderId);
+
+    const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(orderId);
+    res.json({ ok: true, sent_at: nowIso, items, message: "Comanda enviada a cocina correctamente" });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1146,38 +1435,44 @@ app.get("/api/reports/sales-csv", requireRole("admin"), (req, res) => {
     const sales = req.db.prepare(query).all(...params);
 
     // FASE 2.9: Renombrar a "Exportar ventas (CSV)" y agregar desglose de base e IVA por tarifa (13, 4, 2, 1, 0)
-    // El ticket interno (00) se separa según FASE 2.8
+    // FASE 2.8: El ticket interno (00) se separa de los totales fiscales de IVA
     let csv = "\uFEFF";
-    csv += "ID;Fecha;Consecutivo;Clave Hacienda;Tipo Documento;Cliente;Cedula;Medio de Pago;Cajero;Subtotal;Descuento;Base 13%;IVA 13%;Base 4%;IVA 4%;Base 2%;IVA 2%;Base 1%;IVA 1%;Base 0% (Exento);Servicio Ley 10%;Total;Estado Hacienda;Anulado\r\n";
+    csv += "ID;Fecha;Consecutivo;Clave Hacienda;Tipo Documento;Cliente;Cedula;Medio de Pago;Cajero;Subtotal;Descuento (CRC);Base 13%;IVA 13%;Base 4%;IVA 4%;Base 2%;IVA 2%;Base 1%;IVA 1%;Base 0% (Exento);Servicio Ley 10%;Total;Estado Hacienda;Anulado;Venta No Fiscal\r\n";
 
-    const docMap = { "01": "Factura Electrónica", "04": "Tiquete Electrónico", "00": "Ticket Interno", "03": "Nota de Crédito" };
+    const docMap = { "01": "Factura Electrónica", "04": "Tiquete Electrónico", "00": "Ticket Interno (No Fiscal)", "03": "Nota de Crédito" };
     const payMap = { "01": "Efectivo", "02": "Tarjeta", "04": "SINPE Móvil", "99": "Mixto" };
 
     for (const s of sales) {
-      // FASE 2.8: El Ticket Interno (00) se identifica claramente
       const docName = docMap[s.doc_type] || s.doc_type;
       const payName = payMap[s.payment_method] || s.payment_method;
       const cleanCustomer = (s.customer_name || "").replace(/;/g, " ");
       const cleanClave = s.clave || "N/A";
+      const isInternalTicket = s.doc_type === "00";
+      const isVoided = Boolean(s.is_voided);
 
-      // Obtener desglose por tarifa de items si existen
+      // FASE 2.8: El Ticket Interno (00) y las ventas anuladas no computan bases fiscales de IVA
       const items = req.db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(s.order_id);
       let b13 = 0, i13 = 0, b4 = 0, i4 = 0, b2 = 0, i2 = 0, b1 = 0, i1 = 0, b0 = 0;
-      for (const it of items) {
-        const rate = Number(it.tax_rate);
-        const sub = Number(it.unit_price) * Number(it.quantity);
-        const tax = Number(it.tax_amount || 0);
-        if (rate >= 13) { b13 += sub; i13 += tax; }
-        else if (rate >= 4) { b4 += sub; i4 += tax; }
-        else if (rate >= 2) { b2 += sub; i2 += tax; }
-        else if (rate >= 1) { b1 += sub; i1 += tax; }
-        else { b0 += sub; }
+
+      if (!isInternalTicket && !isVoided) {
+        for (const it of items) {
+          const rate = Number(it.tax_rate);
+          const sub = Number(it.unit_price) * Number(it.quantity);
+          const tax = Number(it.tax_amount || 0);
+          if (rate >= 13) { b13 += sub; i13 += tax; }
+          else if (rate >= 4) { b4 += sub; i4 += tax; }
+          else if (rate >= 2) { b2 += sub; i2 += tax; }
+          else if (rate >= 1) { b1 += sub; i1 += tax; }
+          else { b0 += sub; }
+        }
       }
 
-      csv += `${s.id};"${s.created_at}";"${s.consecutive}";"${cleanClave}";"${docName}";"${cleanCustomer}";"${s.customer_id || ''}";"${payName}";"${s.cashier_name || ''}";${s.subtotal};${s.discount};${b13};${i13};${b4};${i4};${b2};${i2};${b1};${i1};${b0};${s.service_charge};${s.total};"${s.hacienda_status}";${s.is_voided ? 'SI' : 'NO'}\r\n`;
+      const discountVal = Number(s.discount_amount || s.discount || 0);
+
+      csv += `${s.id};"${s.created_at}";"${s.consecutive}";"${cleanClave}";"${docName}";"${cleanCustomer}";"${s.customer_id || ''}";"${payName}";"${s.cashier_name || ''}";${s.subtotal};${discountVal};${b13};${i13};${b4};${i4};${b2};${i2};${b1};${i1};${b0};${s.service_charge};${s.total};"${s.hacienda_status}";${isVoided ? 'SI' : 'NO'};${isInternalTicket ? 'SI' : 'NO'}\r\n`;
     }
 
-    const filename = `Reporte_Ventas_${new Date().toISOString().slice(0, 10)}.csv`;
+    const filename = `Exportar_Ventas_${new Date().toISOString().slice(0, 10)}.csv`;
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.send(csv);
