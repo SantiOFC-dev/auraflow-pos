@@ -6,6 +6,7 @@ const express = require("express");
 const cors = require("cors");
 const path = require("path");
 const fs = require("fs");
+const QRCode = require("qrcode");
 const {
   masterDb,
   initMasterDb,
@@ -104,7 +105,7 @@ app.get(["/catalog/:slug", "/menu/:slug"], (_req, res) => {
 // Multi-Tenant Session Resolution Middleware (FASE 1.1 y 1.3)
 function resolveTenant(req, res, next) {
   const authHeader = req.headers.authorization;
-  const token = authHeader?.replace(/^Bearer\s+/i, "");
+  const token = authHeader?.replace(/^Bearer\s+/i, "") || (typeof req.query.token === "string" ? req.query.token : undefined);
 
   if (token) {
     const session = masterDb.prepare("SELECT * FROM sessions WHERE token = ?").get(token);
@@ -568,6 +569,341 @@ app.put("/api/products/:id", requireRole("admin"), (req, res) => {
 app.delete("/api/products/:id", requireRole("admin"), (req, res) => {
   req.db.prepare("UPDATE products SET active = 0 WHERE id = ?").run(req.params.id);
   res.json({ ok: true });
+});
+
+// ----------------------------------------------------
+// INVENTORY & QR ENDPOINTS (SUPERMARKET SHELF LABELS & STOCK)
+// ----------------------------------------------------
+app.get("/api/products/:id/qr", async (req, res) => {
+  const product = req.db.prepare("SELECT * FROM products WHERE id = ?").get(req.params.id);
+  if (!product) return res.status(404).json({ error: "Producto no encontrado" });
+
+  const codeValue = product.barcode || product.sku || `PRD-${product.id}`;
+  try {
+    const qrDataUrl = await QRCode.toDataURL(codeValue, {
+      width: 280,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#ffffff" }
+    });
+    res.json({ ok: true, product, code: codeValue, qr_data_url: qrDataUrl });
+  } catch (err) {
+    res.status(500).json({ error: "Error generando código QR: " + err.message });
+  }
+});
+
+app.post("/api/inventory/quick-adjust", (req, res) => {
+  const { product_id, code, change_qty, new_stock, reason } = req.body;
+  let product = null;
+  if (product_id) {
+    product = req.db.prepare("SELECT * FROM products WHERE id = ?").get(product_id);
+  } else if (code) {
+    product = req.db.prepare("SELECT * FROM products WHERE (barcode = ? OR sku = ?) AND active = 1").get(code, code);
+  }
+
+  if (!product) {
+    return res.status(404).json({ error: "Producto no encontrado en inventario" });
+  }
+
+  const prevStock = Number(product.stock) || 0;
+  let targetStock = prevStock;
+
+  if (new_stock !== undefined && new_stock !== null) {
+    targetStock = Math.max(0, Number(new_stock) || 0);
+  } else if (change_qty !== undefined && change_qty !== null) {
+    targetStock = Math.max(0, prevStock + Number(change_qty));
+  } else {
+    return res.status(400).json({ error: "Debe indicar change_qty o new_stock" });
+  }
+
+  req.db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(targetStock, product.id);
+  const updatedProduct = req.db.prepare("SELECT * FROM products WHERE id = ?").get(product.id);
+
+  res.json({
+    ok: true,
+    product: updatedProduct,
+    previous_stock: prevStock,
+    new_stock: targetStock,
+    difference: round2(targetStock - prevStock),
+    reason: reason || "Ajuste rápido QR"
+  });
+});
+
+app.get("/api/products/labels-html", async (req, res) => {
+  const { id, category_id, search, limit } = req.query;
+  let query = "SELECT p.*, c.name as category_name FROM products p LEFT JOIN categories c ON p.category_id = c.id WHERE p.active = 1";
+  const params = [];
+
+  if (id) {
+    query += " AND p.id = ?";
+    params.push(id);
+  }
+  if (category_id) {
+    query += " AND p.category_id = ?";
+    params.push(category_id);
+  }
+  if (search) {
+    const s = `%${String(search).toLowerCase()}%`;
+    query += " AND (LOWER(p.name) LIKE ? OR p.barcode LIKE ? OR LOWER(p.sku) LIKE ?)";
+    params.push(s, s, s);
+  }
+
+  query += " ORDER BY p.name ASC";
+  if (limit) {
+    query += " LIMIT ?";
+    params.push(Math.min(300, parseInt(limit, 10) || 50));
+  } else if (!id) {
+    query += " LIMIT 200";
+  }
+
+  const products = req.db.prepare(query).all(...params);
+  const businessName = req.tenant?.business_name || "AuraFlow Supermercado";
+
+  const labels = [];
+  for (const p of products) {
+    const codeValue = p.barcode || p.sku || `PRD-${p.id}`;
+    let qrDataUrl = "";
+    try {
+      qrDataUrl = await QRCode.toDataURL(codeValue, {
+        width: 130,
+        margin: 1,
+        color: { dark: "#0f172a", light: "#ffffff" }
+      });
+    } catch (e) {
+      qrDataUrl = "";
+    }
+
+    const basePrice = Number(p.price) || 0;
+    const taxRate = Number(p.tax_rate) || 0;
+    const taxAmount = round2(basePrice * (taxRate / 100));
+    const totalPrice = round2(basePrice + taxAmount);
+
+    labels.push({
+      ...p,
+      codeValue,
+      qrDataUrl,
+      basePrice,
+      taxRate,
+      taxAmount,
+      totalPrice
+    });
+  }
+
+  const fmtCRC = (val) => "₡" + Number(val || 0).toLocaleString("es-CR", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Etiquetas de Góndola y Precio QR - ${escapeHtml(businessName)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #f1f5f9;
+      color: #0f172a;
+      padding: 20px;
+    }
+    .toolbar {
+      position: sticky;
+      top: 0;
+      background: #1e293b;
+      color: white;
+      padding: 12px 20px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+      z-index: 100;
+    }
+    .toolbar h1 { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .toolbar .actions { display: flex; gap: 10px; }
+    .btn {
+      background: #2563eb;
+      color: white;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.2s;
+    }
+    .btn:hover { background: #1d4ed8; }
+    .btn-secondary { background: #475569; }
+    .btn-secondary:hover { background: #334155; }
+
+    .labels-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 12px;
+    }
+
+    /* Standard Supermarket Shelf Tag (Etiqueta de Góndola) */
+    .label-card {
+      background: #ffffff;
+      border: 1.5px dashed #94a3b8;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+      page-break-inside: avoid;
+      break-inside: avoid;
+      min-height: 140px;
+    }
+    .label-header {
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 4px;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .store-badge {
+      font-size: 9px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #64748b;
+    }
+    .unit-badge {
+      font-size: 9px;
+      background: #e2e8f0;
+      color: #334155;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+    .product-title {
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.25;
+      color: #0f172a;
+      margin-bottom: 8px;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      min-height: 32px;
+    }
+    .label-body {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .price-col {
+      flex: 1;
+    }
+    .price-main {
+      font-size: 24px;
+      font-weight: 900;
+      color: #047857;
+      letter-spacing: -0.5px;
+      line-height: 1;
+      margin-bottom: 2px;
+    }
+    .tax-detail {
+      font-size: 9.5px;
+      color: #475569;
+      font-weight: 600;
+    }
+    .sku-detail {
+      font-size: 9px;
+      font-family: monospace;
+      color: #64748b;
+      margin-top: 4px;
+    }
+    .qr-col {
+      width: 72px;
+      height: 72px;
+      flex-shrink: 0;
+      background: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-col img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      image-rendering: pixelated;
+    }
+    .label-footer {
+      margin-top: 6px;
+      padding-top: 4px;
+      border-top: 1px dotted #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+      font-size: 8.5px;
+      color: #94a3b8;
+      font-family: monospace;
+    }
+
+    @media print {
+      body { background: white; padding: 0; }
+      .toolbar { display: none !important; }
+      .labels-grid {
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+      .label-card {
+        border: 1px solid #64748b;
+        border-radius: 4px;
+        box-shadow: none;
+      }
+      @page {
+        margin: 8mm;
+        size: letter;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <h1>🏷️ Etiquetas de Góndola y Códigos QR (${labels.length} productos)</h1>
+    <div class="actions">
+      <button class="btn btn-secondary" onclick="window.close()">✕ Cerrar</button>
+      <button class="btn" onclick="window.print()">🖨️ Imprimir Etiquetas</button>
+    </div>
+  </div>
+
+  <div class="labels-grid">
+    ${labels.map(l => `
+      <div class="label-card">
+        <div class="label-header">
+          <span class="store-badge">${escapeHtml(businessName)}</span>
+          <span class="unit-badge">${escapeHtml(l.unit || "un")}</span>
+        </div>
+        <div class="product-title" title="${escapeHtml(l.name)}">${escapeHtml(l.name)}</div>
+        <div class="label-body">
+          <div class="price-col">
+            <div class="price-main">${fmtCRC(l.totalPrice)}</div>
+            <div class="tax-detail">IVA Incluido (${l.taxRate}%)</div>
+            <div class="sku-detail">Base: ${fmtCRC(l.basePrice)}</div>
+          </div>
+          <div class="qr-col">
+            ${l.qrDataUrl ? `<img src="${l.qrDataUrl}" alt="${escapeHtml(l.codeValue)}" />` : ""}
+          </div>
+        </div>
+        <div class="label-footer">
+          <span>COD: ${escapeHtml(l.codeValue)}</span>
+          ${l.cabys_code ? `<span>CABYS: ${escapeHtml(l.cabys_code)}</span>` : `<span>Stock: ${l.stock}</span>`}
+        </div>
+      </div>
+    `).join("")}
+  </div>
+</body>
+</html>`;
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(html);
 });
 
 // ----------------------------------------------------

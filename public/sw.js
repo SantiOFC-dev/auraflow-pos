@@ -1,5 +1,5 @@
 // AuraFlow POS Service Worker (FASE 5.3: App Shell Caching & Offline Support)
-const CACHE_NAME = "auraflow-shell-v1";
+const CACHE_NAME = "auraflow-shell-v3";
 const APP_SHELL = [
   "/",
   "/index.html",

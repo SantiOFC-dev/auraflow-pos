@@ -5,3 +5,15 @@ data/
 .env
 .env.*
 npm-debug.log*
+
+*.env
+*.sqlite
+*.sqlite3
+__pycache__/
+*.pyc
+*.bak*
+*.log
+repomix-output.xml
+dist/
+build/
+.seen_bans.json

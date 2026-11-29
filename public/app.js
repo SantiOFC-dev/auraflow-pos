@@ -34,6 +34,116 @@ window.fetch = async function(url, options = {}) {
   return response;
 };
 
+
+// ============================================================================
+// OMNICHANNEL SUPERMARKET SCANNER ENGINE (Walmart-Grade QR & 1D/2D Barcodes)
+// ============================================================================
+function parseScannedCode(rawText) {
+  if (!rawText) return null;
+  let code = String(rawText).trim();
+
+  // 1. URL / GS1 Digital Link URI
+  if (code.startsWith("http://") || code.startsWith("https://")) {
+    try {
+      const url = new URL(code);
+      // Query parameters
+      const q = url.searchParams.get("code") ||
+                url.searchParams.get("barcode") ||
+                url.searchParams.get("sku") ||
+                url.searchParams.get("gtin") ||
+                url.searchParams.get("id");
+      if (q) return { code: q.trim(), type: "url_param" };
+
+      // GS1 Digital Link path: /01/{gtin}
+      const gs1Match = url.pathname.match(/\/01\/([0-9]{8,14})/);
+      if (gs1Match) return { code: gs1Match[1], type: "gs1_digital_link" };
+
+      // Last path segment
+      const segs = url.pathname.split("/").filter(Boolean);
+      if (segs.length > 0) {
+        const last = decodeURIComponent(segs[segs.length - 1]);
+        if (last && last.length >= 2) return { code: last.trim(), type: "url_path" };
+      }
+    } catch (e) {}
+  }
+
+  // 2. JSON encoded QR: e.g. {"barcode":"74410010099"} or {"code":"..."}
+  if (code.startsWith("{") && code.endsWith("}")) {
+    try {
+      const obj = JSON.parse(code);
+      const val = obj.barcode || obj.code || obj.sku || obj.id || obj.gtin;
+      if (val) return { code: String(val).trim(), type: "json" };
+    } catch (e) {}
+  }
+
+  // 3. Key-Value formatted QR: CODE:74410010099 or SKU=ARR01
+  const kvMatch = code.match(/^(?:CODE|BARCODE|SKU|GTIN|ID)[:=]([^\s;]+)/i);
+  if (kvMatch) return { code: kvMatch[1].trim(), type: "key_value" };
+
+  // 4. GS1 with AI prefix: (01)07441001009912 or 0107441001009912
+  const aiMatch = code.match(/^\(?01\)?([0-9]{8,14})/);
+  if (aiMatch) return { code: aiMatch[1], type: "gs1_ai" };
+
+  // 5. Raw string (standard barcode or direct text)
+  return { code, type: "raw" };
+}
+
+function findProductByScannedCode(rawText, productsList) {
+  if (!rawText || !productsList || productsList.length === 0) return null;
+  const parsed = parseScannedCode(rawText);
+  if (!parsed || !parsed.code) return null;
+
+  const target = parsed.code.toLowerCase().trim();
+  const targetClean = target.replace(/[^a-z0-9]/gi, "");
+
+  // Strategy 1: Exact match on barcode or SKU
+  let found = productsList.find(p =>
+    (p.barcode && p.barcode.toLowerCase() === target) ||
+    (p.sku && p.sku.toLowerCase() === target)
+  );
+  if (found) return { product: found, quantity: 1, method: "exact" };
+
+  // Strategy 2: Variable weight scale barcode (Carnicería/Supermercado)
+  // Format: 20XXXXXWWWWWC (20 + 5 product digits + 5 weight/price digits + check digit)
+  if (/^2[0-9]{11,12}$/.test(targetClean)) {
+    const itemPrefix = targetClean.substring(0, 7);
+    const subCode = targetClean.substring(2, 7);
+    const valuePart = targetClean.substring(7, 12);
+    found = productsList.find(p => {
+      const b = (p.barcode || "").replace(/[^0-9]/g, "");
+      return b === itemPrefix || b === subCode || b === "20" + subCode;
+    });
+    if (found) {
+      let weight = parseFloat(valuePart) / 1000;
+      if (weight <= 0) weight = 1;
+      return { product: found, quantity: weight, method: "scale_weight", isWeight: true };
+    }
+  }
+
+  // Strategy 3: Leading zero / GTIN normalization (GTIN-14 vs EAN-13 vs UPC-A)
+  const cleanNoLeading = targetClean.replace(/^0+/, "");
+  found = productsList.find(p => {
+    const b = (p.barcode || "").toLowerCase().replace(/[^a-z0-9]/gi, "").replace(/^0+/, "");
+    const s = (p.sku || "").toLowerCase().replace(/[^a-z0-9]/gi, "").replace(/^0+/, "");
+    return (b && (b === cleanNoLeading || cleanNoLeading.startsWith(b))) ||
+           (s && (s === cleanNoLeading || cleanNoLeading.startsWith(s)));
+  });
+  if (found) return { product: found, quantity: 1, method: "gtin_normalized" };
+
+  // Strategy 4: Numeric ID match if applicable
+  if (/^\d+$/.test(target)) {
+    const idNum = parseInt(target, 10);
+    found = productsList.find(p => p.id === idNum);
+    if (found) return { product: found, quantity: 1, method: "id" };
+  }
+
+  // Strategy 5: Exact product name match (case-insensitive)
+  found = productsList.find(p => p.name && p.name.toLowerCase() === target);
+  if (found) return { product: found, quantity: 1, method: "name" };
+
+  return null;
+}
+
 // Simple Web Audio Sound Effects (Zero external file dependencies)
 const playSound = (type = "beep") => {
   try {
@@ -43,13 +153,14 @@ const playSound = (type = "beep") => {
     osc.connect(gain);
     gain.connect(ctx.destination);
 
-    if (type === "beep") {
+    if (type === "beep" || type === "supermarket") {
+      // Walmart/Datalogic Magellan 2450Hz crisp checkout beep
       osc.type = "sine";
-      osc.frequency.setValueAtTime(1200, ctx.currentTime);
-      gain.gain.setValueAtTime(0.1, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
+      osc.frequency.setValueAtTime(2450, ctx.currentTime);
+      gain.gain.setValueAtTime(0.25, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.065);
       osc.start();
-      osc.stop(ctx.currentTime + 0.08);
+      osc.stop(ctx.currentTime + 0.065);
     } else if (type === "success") {
       osc.type = "triangle";
       osc.frequency.setValueAtTime(587.33, ctx.currentTime);
@@ -197,8 +308,20 @@ function App() {
   const [weightModalProduct, setWeightModalProduct] = useState(null);
   const [weightInput, setWeightInput] = useState("1.00");
   const [showScannerModal, setShowScannerModal] = useState(false);
+  const [scanFlash, setScanFlash] = useState(false);
+  const [lastScannedItem, setLastScannedItem] = useState(null);
+  const lastScannedTimeRef = useRef(0);
+  const lastScannedCodeRef = useRef("");
+  const html5QrCodeRef = useRef(null);
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrModalUrl, setQrModalUrl] = useState("");
+  const [showInventoryScanner, setShowInventoryScanner] = useState(false);
+  const [inventoryScannedProduct, setInventoryScannedProduct] = useState(null);
+  const [inventoryContinuousMode, setInventoryContinuousMode] = useState(false);
+  const [inventoryAdjustLoading, setInventoryAdjustLoading] = useState(false);
+  const [productQrModal, setProductQrModal] = useState({ open: false, product: null, qrUrl: "" });
+  const [inventoryQtyInput, setInventoryQtyInput] = useState("");
+  const inventoryHtml5QrCodeRef = useRef(null);
   const [kdsOrders, setKdsOrders] = useState([]);
   const videoRef = useRef(null);
   const scannerStreamRef = useRef(null);
@@ -249,6 +372,8 @@ function App() {
     setShowProductModal(false);
     setWeightModalProduct(null);
     setShowScannerModal(false);
+    setShowInventoryScanner(false);
+    setProductQrModal({ open: false, product: null, qrUrl: "" });
     setShowQrModal(false);
     setShowMobileMore(false);
     setMobileCartDrawerOpen(false);
@@ -298,8 +423,20 @@ function App() {
           e.preventDefault();
           const code = barcodeBuffer.trim();
           barcodeBuffer = "";
-          handleBarcodeScanned(code);
-          searchInputRef.current?.focus();
+          if (showInventoryScanner || activeTab === "products") {
+            handleInventoryBarcodeScanned(code);
+            if (!showInventoryScanner && !productQrModal.open) {
+              const m = findProductByScannedCode(code, products);
+              if (m && m.product) {
+                const codeVal = m.product.barcode || m.product.sku || `PRD-${m.product.id}`;
+                const qrImg = `/api/public/qr?text=${encodeURIComponent(codeVal)}`;
+                setProductQrModal({ open: true, product: m.product, qrUrl: qrImg });
+              }
+            }
+          } else {
+            handleBarcodeScanned(code);
+            searchInputRef.current?.focus();
+          }
         } else {
           barcodeBuffer = "";
         }
@@ -317,7 +454,147 @@ function App() {
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [cartItems, isAuthenticated, closeAllModals]);
+  }, [cartItems, isAuthenticated, activeTab, showInventoryScanner, productQrModal.open, products, closeAllModals]);
+
+  // Supermarket Omnichannel Camera Scanner Lifecycle (Html5Qrcode)
+  useEffect(() => {
+    if (!showScannerModal) {
+      if (html5QrCodeRef.current) {
+        try {
+          html5QrCodeRef.current.stop().then(() => {
+            try { html5QrCodeRef.current.clear(); } catch (e) {}
+            html5QrCodeRef.current = null;
+          }).catch(() => {
+            html5QrCodeRef.current = null;
+          });
+        } catch (e) {
+          html5QrCodeRef.current = null;
+        }
+      }
+      return;
+    }
+
+    let isMounted = true;
+    const startScanner = async () => {
+      setTimeout(async () => {
+        if (!isMounted) return;
+        const el = document.getElementById("supermarket-scanner-view");
+        if (!el || !window.Html5Qrcode) return;
+
+        try {
+          if (html5QrCodeRef.current) {
+            try { await html5QrCodeRef.current.stop(); } catch (e) {}
+          }
+          const scanner = new window.Html5Qrcode("supermarket-scanner-view");
+          html5QrCodeRef.current = scanner;
+
+          const qrBoxSize = (viewfinderWidth, viewfinderHeight) => {
+            const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+            return { width: Math.floor(minEdge * 0.78), height: Math.floor(minEdge * 0.78) };
+          };
+
+          await scanner.start(
+            { facingMode: "environment" },
+            { fps: 25, qrbox: qrBoxSize, aspectRatio: 1.0 },
+            (decodedText) => {
+              handleBarcodeScanned(decodedText);
+            },
+            () => {} // frame mismatch ignore
+          );
+        } catch (err) {
+          console.warn("Scanner camera init notice:", err);
+        }
+      }, 300);
+    };
+
+    startScanner();
+
+    return () => {
+      isMounted = false;
+      if (html5QrCodeRef.current) {
+        try {
+          html5QrCodeRef.current.stop().then(() => {
+            try { html5QrCodeRef.current.clear(); } catch (e) {}
+            html5QrCodeRef.current = null;
+          }).catch(() => {
+            html5QrCodeRef.current = null;
+          });
+        } catch (e) {
+          html5QrCodeRef.current = null;
+        }
+      }
+    };
+  }, [showScannerModal]);
+
+  // Supermarket Inventory Camera Scanner Lifecycle
+  useEffect(() => {
+    if (!showInventoryScanner) {
+      if (inventoryHtml5QrCodeRef.current) {
+        try {
+          inventoryHtml5QrCodeRef.current.stop().then(() => {
+            try { inventoryHtml5QrCodeRef.current.clear(); } catch (e) {}
+            inventoryHtml5QrCodeRef.current = null;
+          }).catch(() => {
+            inventoryHtml5QrCodeRef.current = null;
+          });
+        } catch (e) {
+          inventoryHtml5QrCodeRef.current = null;
+        }
+      }
+      return;
+    }
+
+    let isMounted = true;
+    const startInvScanner = async () => {
+      setTimeout(async () => {
+        if (!isMounted) return;
+        const el = document.getElementById("inventory-scanner-view");
+        if (!el || !window.Html5Qrcode) return;
+
+        try {
+          if (inventoryHtml5QrCodeRef.current) {
+            try { await inventoryHtml5QrCodeRef.current.stop(); } catch (e) {}
+          }
+          const scanner = new window.Html5Qrcode("inventory-scanner-view");
+          inventoryHtml5QrCodeRef.current = scanner;
+
+          const qrBoxSize = (viewfinderWidth, viewfinderHeight) => {
+            const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+            return { width: Math.floor(minEdge * 0.78), height: Math.floor(minEdge * 0.78) };
+          };
+
+          await scanner.start(
+            { facingMode: "environment" },
+            { fps: 25, qrbox: qrBoxSize, aspectRatio: 1.0 },
+            (decodedText) => {
+              handleInventoryBarcodeScanned(decodedText);
+            },
+            () => {}
+          );
+        } catch (err) {
+          console.warn("Inventory scanner camera init notice:", err);
+        }
+      }, 300);
+    };
+
+    startInvScanner();
+
+    return () => {
+      isMounted = false;
+      if (inventoryHtml5QrCodeRef.current) {
+        try {
+          inventoryHtml5QrCodeRef.current.stop().then(() => {
+            try { inventoryHtml5QrCodeRef.current.clear(); } catch (e) {}
+            inventoryHtml5QrCodeRef.current = null;
+          }).catch(() => {
+            inventoryHtml5QrCodeRef.current = null;
+          });
+        } catch (e) {
+          inventoryHtml5QrCodeRef.current = null;
+        }
+      }
+    };
+  }, [showInventoryScanner, inventoryContinuousMode]);
 
   // Initial Auth Check & Tenant App Loading
   useEffect(() => {
@@ -584,19 +861,111 @@ function App() {
   }, [isAuthenticated, activeTab, loadCurrentOrder]);
 
   const handleBarcodeScanned = (code) => {
-    const prod = products.find(p => p.barcode === code || p.sku === code);
-    if (prod) {
-      playSound("beep");
-      handleAddToCart(prod);
+    if (!code) return;
+    const now = Date.now();
+    // Debounce duplicate scans of exact same code within 1100ms
+    if (code === lastScannedCodeRef.current && (now - lastScannedTimeRef.current) < 1100) {
+      return;
+    }
+    lastScannedCodeRef.current = code;
+    lastScannedTimeRef.current = now;
+
+    const match = findProductByScannedCode(code, products);
+    if (match && match.product) {
+      playSound("supermarket");
+      setScanFlash(true);
+      setTimeout(() => setScanFlash(false), 300);
+
+      const qty = match.quantity || 1;
+      setLastScannedItem({
+        name: match.product.name,
+        price: match.product.price,
+        qty,
+        method: match.method,
+        time: now
+      });
+
+      handleAddToCart(match.product, qty, "", match.isWeight);
+      addToast(`✓ ${match.product.name} (${qty > 1 ? qty + ' ' + (match.product.unit || 'un') : '1'}) — ₡${(match.product.price * qty).toLocaleString("es-CR")}`, "success");
     } else {
       playSound("error");
-      addToast(`Código '${code}' no encontrado en catálogo`, "error");
+      addToast(`❌ Código/QR "${String(code).substring(0, 30)}" no encontrado en el catálogo`, "error");
+    }
+  };
+
+  const quickAdjustStock = async (product, changeQty, newStock, reason = "Ajuste QR Inventario") => {
+    if (!product) return;
+    setInventoryAdjustLoading(true);
+    try {
+      const token = localStorage.getItem("auraflow_pos_token");
+      const res = await fetch("/api/inventory/quick-adjust", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "Authorization": `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
+          product_id: product.id,
+          change_qty: changeQty,
+          new_stock: newStock,
+          reason
+        })
+      });
+      const data = await res.json();
+      if (data.ok && data.product) {
+        playSound("supermarket");
+        setProducts(prev => prev.map(p => p.id === data.product.id ? { ...p, stock: data.product.stock } : p));
+        if (inventoryScannedProduct && inventoryScannedProduct.id === data.product.id) {
+          setInventoryScannedProduct(data.product);
+          setInventoryQtyInput(String(data.product.stock));
+        }
+        if (productQrModal.product && productQrModal.product.id === data.product.id) {
+          setProductQrModal(prev => ({ ...prev, product: data.product }));
+        }
+        addToast(`✓ Stock actualizado: ${data.product.name} → ${data.product.stock} ${data.product.unit}`, "success");
+      } else {
+        playSound("error");
+        addToast(data.error || "Error al actualizar stock", "error");
+      }
+    } catch (err) {
+      playSound("error");
+      addToast("Error de conexión al ajustar stock", "error");
+    } finally {
+      setInventoryAdjustLoading(false);
+    }
+  };
+
+  const handleInventoryBarcodeScanned = (code) => {
+    if (!code) return;
+    const now = Date.now();
+    if (code === lastScannedCodeRef.current && (now - lastScannedTimeRef.current) < 1100) {
+      return;
+    }
+    lastScannedCodeRef.current = code;
+    lastScannedTimeRef.current = now;
+
+    const match = findProductByScannedCode(code, products);
+    if (match && match.product) {
+      playSound("supermarket");
+      setScanFlash(true);
+      setTimeout(() => setScanFlash(false), 300);
+      setInventoryScannedProduct(match.product);
+      setInventoryQtyInput(String(match.product.stock));
+
+      if (inventoryContinuousMode) {
+        quickAdjustStock(match.product, 1, undefined, "Recepción continua QR (+1)");
+      } else {
+        addToast(`📦 Producto detectado: ${match.product.name} (Stock: ${match.product.stock} ${match.product.unit})`, "info");
+      }
+    } else {
+      playSound("error");
+      addToast(`❌ Código/QR "${String(code).substring(0, 30)}" no encontrado en inventario`, "error");
     }
   };
 
   // Add product to cart
-  const handleAddToCart = async (product, qty = 1, notes = "") => {
-    if (product.unit === "kg" && !weightModalProduct) {
+  const handleAddToCart = async (product, qty = 1, notes = "", skipWeightCheck = false) => {
+    if (product.unit === "kg" && !weightModalProduct && !skipWeightCheck) {
       setWeightModalProduct(product);
       setWeightInput("1.00");
       return;
@@ -1324,7 +1693,7 @@ function App() {
 
             {/* LEFT: PRODUCTS CATALOG & SEARCH */}
             <div className="flex-1 flex flex-col bg-slate-950 border-r border-slate-800 overflow-hidden">
-              {/* Search Bar */}
+              {/* Supermarket Omnichannel Search & Scan Bar */}
               <div className="p-3 bg-slate-900/60 border-b border-slate-800 flex items-center gap-2">
                 <div className="relative flex-1">
                   <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm">🔍</span>
@@ -1333,9 +1702,16 @@ function App() {
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Buscar producto o escanear código..."
-                    aria-label="Buscar producto o escanear código"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && searchQuery.trim()) {
+                        e.preventDefault();
+                        handleBarcodeScanned(searchQuery.trim());
+                        setSearchQuery("");
+                      }
+                    }}
+                    placeholder="Buscar producto o escanear código/QR..."
+                    aria-label="Buscar producto o escanear código o QR"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium"
                   />
                   {searchQuery && (
                     <button
@@ -1346,6 +1722,17 @@ function App() {
                     </button>
                   )}
                 </div>
+
+                {/* Supermarket Camera Scanner Button */}
+                <button
+                  type="button"
+                  onClick={() => setShowScannerModal(true)}
+                  title="Escanear Código / QR con Cámara (Modo Supermercado)"
+                  className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-600/30 transition shrink-0 active:scale-95"
+                >
+                  <span className="text-sm">📷</span>
+                  <span className="hidden sm:inline">Escanear</span>
+                </button>
               </div>
 
               {/* Categories Bar */}
@@ -1447,7 +1834,7 @@ function App() {
               )}
 
               {/* Items List */}
-              <div className="flex-1 p-2 space-y-1.5 overflow-y-auto">
+              <div className={`flex-1 p-2 space-y-1.5 overflow-y-auto transition-all ${scanFlash ? 'ring-2 ring-emerald-400 bg-emerald-950/20' : ''}`}>
                 {cartItems.length === 0 ? (
                   <div className="h-48 flex flex-col items-center justify-center text-slate-500 text-xs">
                     <span>🛒</span>
@@ -1789,16 +2176,51 @@ function App() {
         {/* TAB 5: CATALOGO & STOCK */}
         {activeTab === "products" && (
           <div className="flex-1 p-4 overflow-y-auto bg-slate-950">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-base font-bold text-white">Catálogo de Productos & Inventario</h2>
-              {user?.role === "admin" && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <span>Catálogo de Productos & Inventario</span>
+                  <span className="text-[10px] bg-indigo-500/20 text-indigo-300 font-bold px-2 py-0.5 rounded-full border border-indigo-500/30">
+                    QR Supermercado
+                  </span>
+                </h2>
+                <p className="text-[11px] text-slate-400">Control de existencias con escáner QR y etiquetas oficiales de góndola</p>
+              </div>
+
+              <div className="flex items-center flex-wrap gap-2">
                 <button
-                  onClick={() => { setEditingProduct(null); setShowProductModal(true); }}
-                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow"
+                  type="button"
+                  onClick={() => {
+                    setInventoryScannedProduct(null);
+                    setShowInventoryScanner(true);
+                  }}
+                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow flex items-center gap-1.5 transition active:scale-95"
+                  title="Escanear QR con la cámara para conteo o ajuste de existencias"
                 >
-                  + Nuevo Producto
+                  <span>📷 Escanear QR Stock</span>
                 </button>
-              )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const token = localStorage.getItem("auraflow_pos_token") || "";
+                    window.open(`/api/products/labels-html?token=${encodeURIComponent(token)}`, "_blank");
+                  }}
+                  className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl border border-slate-700 shadow flex items-center gap-1.5 transition active:scale-95"
+                  title="Imprimir etiquetas de góndola con precios e IVA para todos los productos"
+                >
+                  <span>🏷️ Imprimir Góndolas QR</span>
+                </button>
+
+                {user?.role === "admin" && (
+                  <button
+                    onClick={() => { setEditingProduct(null); setShowProductModal(true); }}
+                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow transition"
+                  >
+                    + Nuevo Producto
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
@@ -1825,7 +2247,19 @@ function App() {
                         <td className="p-3">{p.tax_rate}%</td>
                         <td className="p-3 font-mono text-emerald-400 font-bold">₡{Number(p.price).toLocaleString("es-CR")}</td>
                         <td className="p-3 font-mono">{p.stock} {p.unit}</td>
-                        <td className="p-3 text-right space-x-1.5">
+                        <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const codeVal = p.barcode || p.sku || `PRD-${p.id}`;
+                              const qrImg = `/api/public/qr?text=${encodeURIComponent(codeVal)}`;
+                              setProductQrModal({ open: true, product: p, qrUrl: qrImg });
+                            }}
+                            className="px-2 py-1 bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-500/40 text-indigo-300 rounded text-xs font-bold transition"
+                            title="Ver y generar código QR y etiqueta de góndola"
+                          >
+                            🏷️ QR
+                          </button>
                           {user?.role === "admin" && (
                             <>
                               <button
@@ -2693,6 +3127,139 @@ function App() {
         </div>
       )}
 
+      {/* ---------------------------------------------------- */}
+      {/* SUPERMARKET OMNICHANNEL SCANNER MODAL (QR & 1D/2D BARCODES) */}
+      {/* ---------------------------------------------------- */}
+      {showScannerModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/90 backdrop-blur-md animate-in fade-in duration-150">
+          <div className="w-full max-w-lg bg-slate-900 border border-indigo-500/40 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            
+            {/* Top Bar: Title, Live Order Total & Close */}
+            <div className="p-4 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30 flex items-center justify-center text-lg animate-pulse">
+                  📷
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white flex items-center gap-1.5">
+                    <span>Escáner de Supermercado</span>
+                    <span className="text-[10px] bg-emerald-500/20 text-emerald-300 font-bold px-1.5 py-0.5 rounded-full">
+                      QR & Barras
+                    </span>
+                  </h3>
+                  <div className="text-[11px] text-slate-400 font-mono flex items-center gap-2">
+                    <span>Orden actual:</span>
+                    <span className="text-emerald-400 font-bold">
+                      ₡{(currentOrder?.total || 0).toLocaleString("es-CR")}
+                    </span>
+                    <span className="text-slate-500">•</span>
+                    <span>{cartItems.reduce((acc, it) => acc + it.quantity, 0)} artículos</span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowScannerModal(false)}
+                className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl transition flex items-center gap-1 active:scale-95"
+              >
+                <span>✓ Listo</span>
+              </button>
+            </div>
+
+            {/* Viewfinder Area */}
+            <div className="relative bg-black flex items-center justify-center overflow-hidden min-h-[300px] sm:min-h-[340px]">
+              {/* HTML5 QR Container */}
+              <div id="supermarket-scanner-view" className="w-full h-full max-w-md"></div>
+
+              {/* Laser Target Reticle Overlay */}
+              <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-6">
+                <div className={`w-64 h-64 border-2 rounded-2xl relative transition-all duration-200 ${
+                  scanFlash ? 'border-emerald-400 shadow-[0_0_30px_rgba(52,211,153,0.8)]' : 'border-indigo-500/70'
+                }`}>
+                  {/* Corner Marks */}
+                  <div className="absolute -top-1 -left-1 w-6 h-6 border-t-4 border-l-4 border-emerald-400 rounded-tl-lg"></div>
+                  <div className="absolute -top-1 -right-1 w-6 h-6 border-t-4 border-r-4 border-emerald-400 rounded-tr-lg"></div>
+                  <div className="absolute -bottom-1 -left-1 w-6 h-6 border-b-4 border-l-4 border-emerald-400 rounded-bl-lg"></div>
+                  <div className="absolute -bottom-1 -right-1 w-6 h-6 border-b-4 border-r-4 border-emerald-400 rounded-br-lg"></div>
+
+                  {/* Animated Laser Beam */}
+                  <div className="absolute inset-x-2 h-0.5 bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_8px_#10b981] animate-pulse"
+                       style={{ animation: 'scanLaser 2s infinite ease-in-out' }}></div>
+                </div>
+              </div>
+
+              {/* Status Hint */}
+              <div className="absolute top-3 inset-x-0 flex justify-center pointer-events-none">
+                <span className="bg-slate-900/80 backdrop-blur-sm text-slate-200 text-[11px] font-medium px-3 py-1 rounded-full border border-slate-700/60 shadow">
+                  Apunta la cámara al código QR o de barras del producto
+                </span>
+              </div>
+            </div>
+
+            {/* Last Scanned Item Banner (Continuous Supermarket Lane Feedback) */}
+            {lastScannedItem && (
+              <div className="bg-emerald-950/80 border-t border-b border-emerald-500/40 px-4 py-2 flex items-center justify-between text-xs text-emerald-100 animate-in slide-in-from-top-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-base text-emerald-400">✓</span>
+                  <div className="truncate">
+                    <span className="font-bold text-white truncate block">{lastScannedItem.name}</span>
+                    <span className="text-[10px] text-emerald-300 font-mono">
+                      {lastScannedItem.qty}x • ₡{lastScannedItem.price.toLocaleString("es-CR")} c/u
+                    </span>
+                  </div>
+                </div>
+                <span className="font-mono font-black text-emerald-400 text-sm shrink-0 ml-2">
+                  +₡{(lastScannedItem.price * lastScannedItem.qty).toLocaleString("es-CR")}
+                </span>
+              </div>
+            )}
+
+            {/* Bottom Controls Bar: Manual input fallback & Done button */}
+            <div className="p-3 bg-slate-950 border-t border-slate-800 space-y-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const input = e.target.manualCode;
+                  if (input && input.value.trim()) {
+                    handleBarcodeScanned(input.value.trim());
+                    input.value = "";
+                  }
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  name="manualCode"
+                  placeholder="O escribe/pega el código o URL del QR..."
+                  className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow transition active:scale-95"
+                >
+                  Agregar
+                </button>
+              </form>
+
+              <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                  <span>Modo Continuo de Supermercado activo</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowScannerModal(false)}
+                  className="text-indigo-400 hover:text-indigo-300 font-semibold"
+                >
+                  Cerrar escáner
+                </button>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      )}
+
       {/* DIGITAL MENU QR MODAL (FASE 4.11: Local QR via /api/public/qr) */}
       {showQrModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm">
@@ -2898,6 +3465,334 @@ function App() {
               <button onClick={() => setVoidSaleModal({ open: false, sale: null, reason: "" })} className="flex-1 py-2 bg-slate-800 text-slate-300 rounded-xl font-bold">Cancelar</button>
               <button onClick={confirmVoidSale} className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold">Confirmar Anulación</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------------------------------------------------- */}
+      {/* PRODUCT QR & SUPERMARKET SHELF LABEL MODAL */}
+      {/* ---------------------------------------------------- */}
+      {productQrModal.open && productQrModal.product && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-md bg-slate-900 border border-indigo-500/40 rounded-3xl p-5 shadow-2xl flex flex-col space-y-4 max-h-[92vh] overflow-y-auto">
+            {/* Header */}
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <span className="text-xl">🏷️</span>
+                <div>
+                  <h3 className="font-bold text-sm text-white">Etiqueta de Góndola & Código QR</h3>
+                  <p className="text-[10px] text-slate-400">Escaneable por caja POS y control de inventario</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProductQrModal({ open: false, product: null, qrUrl: "" })}
+                className="text-slate-400 hover:text-white font-bold p-1 rounded-lg"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Shelf Label Preview Card (Estilo Góndola Supermercado) */}
+            <div className="bg-white text-slate-900 rounded-2xl p-4 shadow-lg border border-slate-300">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 mb-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                  {tenant?.business_name || "AuraFlow Supermercado"}
+                </span>
+                <span className="text-[10px] bg-slate-200 text-slate-700 font-bold px-2 py-0.5 rounded">
+                  {productQrModal.product.unit || "un"}
+                </span>
+              </div>
+
+              <div className="font-black text-sm text-slate-900 mb-2 leading-tight">
+                {productQrModal.product.name}
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-2xl font-black text-emerald-700 tracking-tight leading-none">
+                    ₡{Math.round(Number(productQrModal.product.price) * (1 + Number(productQrModal.product.tax_rate || 0) / 100)).toLocaleString("es-CR")}
+                  </div>
+                  <div className="text-[10px] font-bold text-slate-600 mt-0.5">
+                    IVA Incluido ({productQrModal.product.tax_rate}%)
+                  </div>
+                  <div className="text-[9px] text-slate-500 font-mono mt-0.5">
+                    Base: ₡{Number(productQrModal.product.price).toLocaleString("es-CR")}
+                  </div>
+                </div>
+
+                <div className="w-24 h-24 bg-white p-1 rounded border border-slate-200 flex items-center justify-center">
+                  <img
+                    src={productQrModal.qrUrl}
+                    alt={productQrModal.product.name}
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-2 pt-2 border-t border-dashed border-slate-300 flex justify-between text-[9px] text-slate-500 font-mono">
+                <span>COD: {productQrModal.product.barcode || productQrModal.product.sku}</span>
+                {productQrModal.product.cabys_code && <span>CABYS: {productQrModal.product.cabys_code}</span>}
+              </div>
+            </div>
+
+            {/* Quick Stock Management Section */}
+            <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <span>📦 Existencias actuales:</span>
+                  <span className="text-emerald-400 font-mono text-sm">{productQrModal.product.stock} {productQrModal.product.unit}</span>
+                </span>
+                {inventoryAdjustLoading && (
+                  <span className="text-[10px] text-indigo-400 font-bold animate-pulse">Guardando...</span>
+                )}
+              </div>
+
+              {/* Quick Adjustment +/- Buttons */}
+              <div className="grid grid-cols-6 gap-1.5 text-xs font-mono font-bold">
+                {[-10, -5, -1, 1, 5, 10].map(delta => (
+                  <button
+                    key={delta}
+                    type="button"
+                    disabled={inventoryAdjustLoading}
+                    onClick={() => quickAdjustStock(productQrModal.product, delta, undefined, `Ajuste manual rápido (${delta > 0 ? '+' : ''}${delta})`)}
+                    className={`py-1.5 rounded-lg border transition active:scale-95 ${
+                      delta > 0
+                        ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/60'
+                        : 'bg-rose-950/60 border-rose-500/40 text-rose-300 hover:bg-rose-900/60'
+                    }`}
+                  >
+                    {delta > 0 ? `+${delta}` : delta}
+                  </button>
+                ))}
+              </div>
+
+              {/* Direct Stock Override Input */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const val = parseFloat(e.target.directStock.value);
+                  if (!isNaN(val) && val >= 0) {
+                    quickAdjustStock(productQrModal.product, undefined, val, "Conteo físico directo");
+                  }
+                }}
+                className="flex gap-2 pt-1"
+              >
+                <input
+                  name="directStock"
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder="Conteo físico exacto..."
+                  className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="submit"
+                  disabled={inventoryAdjustLoading}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs transition active:scale-95"
+                >
+                  Fijar Stock
+                </button>
+              </form>
+            </div>
+
+            {/* Actions */}
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const token = localStorage.getItem("auraflow_pos_token") || "";
+                  window.open(`/api/products/labels-html?id=${productQrModal.product.id}&token=${encodeURIComponent(token)}`, "_blank");
+                }}
+                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow transition active:scale-95"
+              >
+                <span>🖨️ Imprimir Etiqueta Góndola</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setProductQrModal({ open: false, product: null, qrUrl: "" })}
+                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------------------------------------------------- */}
+      {/* INVENTORY QR & BARCODE SCANNER MODAL */}
+      {/* ---------------------------------------------------- */}
+      {showInventoryScanner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/90 backdrop-blur-md animate-in fade-in duration-150">
+          <div className="w-full max-w-lg bg-slate-900 border border-emerald-500/40 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            
+            {/* Top Bar */}
+            <div className="p-4 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-lg animate-pulse">
+                  📦
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white flex items-center gap-1.5">
+                    <span>Escáner de Inventario & Stock QR</span>
+                    <span className="text-[10px] bg-emerald-500/20 text-emerald-300 font-bold px-1.5 py-0.5 rounded-full">
+                      Recepción & Ajuste
+                    </span>
+                  </h3>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    Escanea cualquier QR de producto o etiqueta de góndola
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowInventoryScanner(false)}
+                className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl transition active:scale-95"
+              >
+                ✕ Cerrar
+              </button>
+            </div>
+
+            {/* Continuous Mode Switch (Supermarket Receiving) */}
+            <div className="bg-slate-950 px-4 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={inventoryContinuousMode}
+                  onChange={(e) => setInventoryContinuousMode(e.target.checked)}
+                  className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-emerald-500 w-4 h-4"
+                />
+                <span className={`font-bold ${inventoryContinuousMode ? 'text-emerald-400' : 'text-slate-300'}`}>
+                  ⚡ Modo Recepción Continua (+1 por escaneo)
+                </span>
+              </label>
+              {inventoryContinuousMode && (
+                <span className="text-[10px] bg-emerald-950 border border-emerald-500/40 text-emerald-300 font-bold px-2 py-0.5 rounded-full">
+                  Activo
+                </span>
+              )}
+            </div>
+
+            {/* Viewfinder Area */}
+            <div className="relative bg-black flex items-center justify-center overflow-hidden min-h-[260px] sm:min-h-[290px]">
+              <div id="inventory-scanner-view" className="w-full h-full max-w-md"></div>
+
+              {/* Laser Target Reticle Overlay */}
+              <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-6">
+                <div className={`w-64 h-64 border-2 rounded-2xl relative transition-all duration-200 ${
+                  scanFlash ? 'border-emerald-400 shadow-[0_0_30px_rgba(52,211,153,0.8)]' : 'border-emerald-500/70'
+                }`}>
+                  <div className="absolute -top-1 -left-1 w-6 h-6 border-t-4 border-l-4 border-emerald-400 rounded-tl-lg"></div>
+                  <div className="absolute -top-1 -right-1 w-6 h-6 border-t-4 border-r-4 border-emerald-400 rounded-tr-lg"></div>
+                  <div className="absolute -bottom-1 -left-1 w-6 h-6 border-b-4 border-l-4 border-emerald-400 rounded-bl-lg"></div>
+                  <div className="absolute -bottom-1 -right-1 w-6 h-6 border-b-4 border-r-4 border-emerald-400 rounded-br-lg"></div>
+
+                  <div className="absolute inset-x-2 h-0.5 bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_8px_#10b981] animate-pulse"
+                       style={{ animation: 'scanLaser 2s infinite ease-in-out' }}></div>
+                </div>
+              </div>
+
+              <div className="absolute top-3 inset-x-0 flex justify-center pointer-events-none">
+                <span className="bg-slate-900/80 backdrop-blur-sm text-slate-200 text-[11px] font-medium px-3 py-1 rounded-full border border-slate-700/60 shadow">
+                  Apunta al código QR de la etiqueta o producto
+                </span>
+              </div>
+            </div>
+
+            {/* Scanned Product Quick-Adjust Card */}
+            {inventoryScannedProduct && (
+              <div className="p-4 bg-slate-950 border-t border-slate-800 space-y-3 animate-in slide-in-from-top-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-white text-sm">{inventoryScannedProduct.name}</div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {inventoryScannedProduct.barcode || inventoryScannedProduct.sku} • ₡{Number(inventoryScannedProduct.price).toLocaleString("es-CR")}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-slate-400 block">Stock actual</span>
+                    <span className="font-mono font-black text-emerald-400 text-base">
+                      {inventoryScannedProduct.stock} {inventoryScannedProduct.unit}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Adjust buttons */}
+                <div className="grid grid-cols-6 gap-1.5 text-xs font-mono font-bold">
+                  {[-10, -5, -1, 1, 5, 10].map(delta => (
+                    <button
+                      key={delta}
+                      type="button"
+                      disabled={inventoryAdjustLoading}
+                      onClick={() => quickAdjustStock(inventoryScannedProduct, delta, undefined, `Ajuste QR (${delta > 0 ? '+' : ''}${delta})`)}
+                      className={`py-1.5 rounded-lg border transition active:scale-95 ${
+                        delta > 0
+                          ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/60'
+                          : 'bg-rose-950/60 border-rose-500/40 text-rose-300 hover:bg-rose-900/60'
+                      }`}
+                    >
+                      {delta > 0 ? `+${delta}` : delta}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Exact count override */}
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={inventoryQtyInput}
+                    onChange={(e) => setInventoryQtyInput(e.target.value)}
+                    placeholder="Conteo físico exacto..."
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={inventoryAdjustLoading}
+                    onClick={() => {
+                      const val = parseFloat(inventoryQtyInput);
+                      if (!isNaN(val) && val >= 0) {
+                        quickAdjustStock(inventoryScannedProduct, undefined, val, "Conteo físico en escáner");
+                      }
+                    }}
+                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition active:scale-95 shadow"
+                  >
+                    Fijar Conteo
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Manual input fallback */}
+            <div className="p-3 bg-slate-900 border-t border-slate-800">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const input = e.target.manualInvCode;
+                  if (input && input.value.trim()) {
+                    handleInventoryBarcodeScanned(input.value.trim());
+                    input.value = "";
+                  }
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  name="manualInvCode"
+                  placeholder="O escribe/pega SKU, código de barras o URL de QR..."
+                  className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs shadow transition active:scale-95"
+                >
+                  Buscar
+                </button>
+              </form>
+            </div>
+
           </div>
         </div>
       )}
