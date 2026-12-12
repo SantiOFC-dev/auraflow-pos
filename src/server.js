@@ -13,9 +13,11 @@ const {
   getTenantDb,
   registerTenant,
   loginTenant,
+  loginTenantWithIdentity,
   createDemoSession,
   hashPassword
 } = require("./tenantManager");
+const { verifyAuraFlowIdentity, getCookieToken } = require("./auraflowId");
 const {
   RateLimiter,
   escapeHtml,
@@ -38,13 +40,24 @@ initMasterDb();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3030);
-const HACIENDA_API_URL = process.env.HACIENDA_API_URL || "http://localhost:3095";
-const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
+const HACIENDA_API_URL = process.env.HACIENDA_API_URL || "http://127.0.0.1:3095";
+const ALLOWED_CORS_ORIGINS = new Set([
+  "https://pos.auraflowtech.lat",
+  "https://auraflowtech.lat",
+  ...(process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.split(",").map(s => s.trim()).filter(s => s && s !== "*")
+    : [])
+]);
 
-// CORS configurable
+// CORS estricto: nunca reflejar orígenes arbitrarios con credentials: true
 app.use(
   cors({
-    origin: CORS_ORIGIN === "*" ? true : CORS_ORIGIN.split(",").map(s => s.trim()),
+    origin: (origin, callback) => {
+      if (!origin || ALLOWED_CORS_ORIGINS.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true
   })
 );
@@ -102,57 +115,76 @@ app.get(["/catalog/:slug", "/menu/:slug"], (_req, res) => {
   res.sendFile(path.join(__dirname, "..", "public", "catalog.html"));
 });
 
+// Public health check verifying masterDb
+app.get("/api/health", (_req, res) => {
+  try {
+    const row = masterDb.prepare("SELECT 1 AS ok").get();
+    if (!row || row.ok !== 1) throw new Error("masterDb check failed");
+    res.json({ ok: true, service: "auraflow-pos", db: "ok" });
+  } catch (err) {
+    res.status(503).json({ ok: false, service: "auraflow-pos", error: err.message });
+  }
+});
+
 // Multi-Tenant Session Resolution Middleware (FASE 1.1 y 1.3)
-function resolveTenant(req, res, next) {
+async function resolveTenant(req, res, next) {
+  if (req.path.startsWith("/api/") && typeof req.query.token === "string" && req.query.token.length > 0) {
+    return res.status(400).json({ error: "No se permite enviar token en query string; usa el header Authorization: Bearer." });
+  }
   const authHeader = req.headers.authorization;
-  const token = authHeader?.replace(/^Bearer\s+/i, "") || (typeof req.query.token === "string" ? req.query.token : undefined);
+  const token = authHeader?.replace(/^Bearer\s+/i, "");
 
   if (token) {
     const session = masterDb.prepare("SELECT * FROM sessions WHERE token = ?").get(token);
     if (session) {
-      // Verificar expiración de sesión (12 horas)
       const nowIso = new Date().toISOString();
       if (session.expires_at && session.expires_at < nowIso) {
         masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
-        req.tenant = null;
-        req.user = null;
-        req.db = null;
+        req.tenant = null; req.user = null; req.db = null;
         return next();
+      }
+
+      if (session.identity_subject) {
+        const central = await verifyAuraFlowIdentity(req, true);
+        if (!central.ok && central.status === 503) {
+          return res.status(503).json({ error: "AuraFlow ID no disponible; intenta de nuevo en unos minutos." });
+        }
+        if (!central.ok || central.identity.id !== session.identity_subject) {
+          masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+          req.tenant = null; req.user = null; req.db = null;
+          return next();
+        }
       }
 
       const tenant = masterDb.prepare("SELECT * FROM tenants WHERE id = ? AND status = 'active'").get(session.tenant_id);
       if (tenant) {
-        // Actualizar last_seen
         masterDb.prepare("UPDATE sessions SET last_seen = ? WHERE token = ?").run(nowIso, token);
-
         req.tenant = tenant;
-        req.user = {
-          id: session.user_id,
-          username: session.user_name,
-          name: session.user_name,
-          role: session.user_role
-        };
+        req.user = { id: session.user_id, username: session.user_name, name: session.user_name, role: session.user_role };
         req.db = getTenantDb(tenant.id);
         return next();
       }
     }
   }
 
-  // Sin fallback silencioso al tenant demo
   req.tenant = null;
   req.user = null;
   req.db = null;
   next();
 }
 
-app.use(resolveTenant);
+app.use((req, res, next) => {
+  resolveTenant(req, res, next).catch(next);
+});
 
 // Middleware to enforce authentication on all private API endpoints (FASE 1.1)
 app.use((req, res, next) => {
   if (
+    req.path === "/api/health" ||
     req.path.startsWith("/api/public/") ||
     req.path === "/api/auth/register" ||
     req.path === "/api/auth/login-tenant" ||
+    req.path === "/api/auth/sso" ||
     req.path === "/api/auth/demo" ||
     !req.path.startsWith("/api/")
   ) {
@@ -173,6 +205,7 @@ app.use((req, res, next) => {
 
 // Role enforcement middleware (FASE 1.6)
 function requireRole(...allowedRoles) {
+  const roles = allowedRoles.flat();
   return (req, res, next) => {
     if (!req.user || !req.tenant) {
       return res.status(401).json({ error: "Sesión requerida" });
@@ -180,9 +213,9 @@ function requireRole(...allowedRoles) {
     if (req.user.role === "viewer") {
       return res.status(403).json({ error: "Modo demo de solo lectura" });
     }
-    if (!allowedRoles.includes(req.user.role)) {
+    if (!roles.includes(req.user.role)) {
       return res.status(403).json({
-        error: `Acceso denegado. Se requiere uno de los siguientes roles: ${allowedRoles.join(", ")}`
+        error: `Acceso denegado. Se requiere uno de los siguientes roles: ${roles.join(", ")}`
       });
     }
     next();
@@ -201,49 +234,26 @@ function getTenantConfig(db) {
 // ----------------------------------------------------
 // MULTI-TENANT AUTH & REGISTRATION ENDPOINTS
 // ----------------------------------------------------
-app.post("/api/auth/register", (req, res) => {
-  const ip = getClientIp(req);
-  const rate = registerLimiter.check(ip);
-  if (rate.blocked) {
-    return res.status(429).json({ error: `Demasiados intentos. Intenta de nuevo en ${rate.retryAfterSec} segundos.` });
-  }
-
-  try {
-    const { business_name, business_type = "supermarket", email, password, admin_name, admin_pin } = req.body;
-    const result = registerTenant({
-      business_name,
-      business_type,
-      email,
-      password,
-      admin_name,
-      admin_pin
-    });
-    registerLimiter.reset(ip);
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    registerLimiter.hit(ip);
-    res.status(400).json({ error: err.message });
-  }
+app.post("/api/auth/register", (_req, res) => {
+  res.status(410).json({ error: "El alta de negocios se realiza en AuraFlow App Portal. Luego entra aquí con AuraFlow ID." });
 });
 
-app.post("/api/auth/login-tenant", async (req, res) => {
-  const ip = getClientIp(req);
-  const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: "Correo y contraseña requeridos" });
+app.post("/api/auth/login-tenant", (_req, res) => {
+  res.status(410).json({ error: "El acceso por contraseña local fue retirado. Continúa con AuraFlow ID." });
+});
 
-  const rateKey = `${ip}:${String(email).trim().toLowerCase()}`;
-  const rate = loginLimiter.check(rateKey);
-  if (rate.blocked) {
-    return res.status(429).json({ error: `Demasiados intentos de inicio de sesión. Reintenta en ${rate.retryAfterSec} segundos.` });
+// AuraFlow ID login exchange; the opaque central session is never used as a POS tenant token.
+app.get("/api/auth/sso", async (req, res) => {
+  const verified = await verifyAuraFlowIdentity(req);
+  if (!verified.ok) {
+    const status = verified.status === 503 ? 503 : verified.status;
+    return res.status(status).json({ error: status === 503 ? "AuraFlow ID no disponible" : "Inicia sesión con AuraFlow ID" });
   }
-
   try {
-    const result = await loginTenant({ email, password });
-    loginLimiter.reset(rateKey);
-    res.json({ ok: true, ...result });
+    const result = loginTenantWithIdentity(verified.identity);
+    return res.json({ ok: true, ...result, auth_provider: "auraflow-id" });
   } catch (err) {
-    loginLimiter.hit(rateKey);
-    res.status(401).json({ error: err.message });
+    return res.status(403).json({ error: err.message });
   }
 });
 
@@ -257,10 +267,19 @@ app.post("/api/auth/demo", (_req, res) => {
   }
 });
 
-app.post("/api/auth/logout", (req, res) => {
+app.post("/api/auth/logout", async (req, res) => {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-  if (token) {
-    masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+  if (token) masterDb.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+  const identityToken = getCookieToken(req);
+  if (identityToken) {
+    try {
+      await fetch(process.env.AURAFLOW_LOGOUT_URL || "http://127.0.0.1:8000/api/sso/logout", {
+        method: "POST",
+        headers: { authorization: `Bearer ${identityToken}`, "content-type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(2500)
+      });
+    } catch {}
   }
   res.json({ ok: true });
 });
@@ -591,7 +610,7 @@ app.get("/api/products/:id/qr", async (req, res) => {
   }
 });
 
-app.post("/api/inventory/quick-adjust", (req, res) => {
+app.post("/api/inventory/quick-adjust", requireRole(["owner", "admin", "manager"]), (req, res) => {
   const { product_id, code, change_qty, new_stock, reason } = req.body;
   let product = null;
   if (product_id) {
@@ -997,8 +1016,12 @@ app.get("/api/public/qr", async (req, res) => {
   try {
     const text = req.query.text || req.query.url;
     if (!text) return res.status(400).send("Falta parámetro text o url");
+    const textStr = String(text);
+    if (textStr.length > 512) {
+      return res.status(400).send("El texto o URL excede el límite máximo de 512 caracteres");
+    }
     const qrcode = require("qrcode");
-    const buf = await qrcode.toBuffer(String(text), { margin: 1, width: 260 });
+    const buf = await qrcode.toBuffer(textStr, { margin: 1, width: 260 });
     res.setHeader("Content-Type", "image/png");
     res.setHeader("Cache-Control", "public, max-age=86400");
     res.send(buf);
@@ -1868,6 +1891,6 @@ app.get("/api/hacienda/status", async (_req, res) => {
   res.json({ online: false, message: "Facturador electrónico no conectado o en modo local simulado." });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`🚀 AuraFlow Multi-Tenant Adaptive POS running on http://0.0.0.0:${PORT}`);
+app.listen(PORT, "127.0.0.1", () => {
+  console.log(`🚀 AuraFlow Multi-Tenant Adaptive POS running on http://127.0.0.1:${PORT}`);
 });

@@ -1,5 +1,12 @@
 # CHANGES — Endurecimiento Integral de AuraFlow POS
 
+## AuraFlow ID y tenant de POS · 2026-12-01
+
+- El acceso de negocio se realiza con AuraFlow ID; el primer ingreso vincula el tenant existente por correo verificado o crea uno con catálogo inicial.
+- Las sesiones POS enlazadas vuelven a validar la sesión central; cerrar sesión en POS revoca también AuraFlow ID.
+- Se retiraron el login/registro locales de negocio. La demo conserva acceso de solo lectura.
+- El índice maestro se respaldó en `data/master.db.before-sso-20261201` antes de agregar las columnas de enlace.
+
 Este documento registra cada decisión arquitectónica, las migraciones automáticas de base de datos,
 las nuevas variables de entorno y las pruebas de seguridad y fiscalidad implementadas.
 Las decisiones ambiguas se resolvieron eligiendo la opción más segura y se marcan con **Decisión**.

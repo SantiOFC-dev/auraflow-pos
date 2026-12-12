@@ -24,7 +24,10 @@ window.fetch = async function(url, options = {}) {
     typeof url === "string" &&
     !url.startsWith("/api/auth/login") &&
     !url.startsWith("/api/auth/register") &&
-    !url.startsWith("/api/auth/demo")
+    !url.startsWith("/api/auth/demo") &&
+    !url.startsWith("/api/auth/sso") &&
+    !url.startsWith("/api/auth/logout") &&
+    !url.startsWith("/api/auth/tenant-info")
   ) {
     localStorage.removeItem("auraflow_pos_token");
     if (window.__posHandleLogout) {
@@ -600,15 +603,15 @@ function App() {
   useEffect(() => {
     const initApp = async () => {
       const token = localStorage.getItem("auraflow_pos_token");
-      if (!token) {
-        setIsAuthenticated(false);
-        setAuthChecking(false);
-        return;
-      }
       try {
-        const res = await fetch("/api/auth/tenant-info");
+        let res = token ? await fetch("/api/auth/tenant-info") : null;
+        if (!res || !res.ok) {
+          if (token) localStorage.removeItem("auraflow_pos_token");
+          res = await fetch("/api/auth/sso", { credentials: "same-origin" });
+        }
         if (res.ok) {
           const data = await res.json();
+          if (data.token) localStorage.setItem("auraflow_pos_token", data.token);
           setTenant(data.tenant);
           setUser(data.user);
           setIsAuthenticated(true);
@@ -627,7 +630,7 @@ function App() {
             } catch (e) {}
           }
         } else {
-          localStorage.removeItem("auraflow_pos_token");
+          if (token) localStorage.removeItem("auraflow_pos_token");
           setIsAuthenticated(false);
         }
       } catch (e) {
@@ -754,7 +757,8 @@ function App() {
     }
   };
 
-  const handleLogoutTenant = () => {
+  const handleLogoutTenant = async () => {
+    try { await fetch("/api/auth/logout", { method: "POST" }); } catch (e) {}
     localStorage.removeItem("auraflow_pos_token");
     setIsAuthenticated(false);
     setUser(null);
@@ -1436,119 +1440,38 @@ function App() {
     );
   }
 
-  // LOGIN / REGISTER SCREENS
+  // AuraFlow ID is the account entry point; POS keeps a separate read-only demo session.
   if (!isAuthenticated) {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
         <ToastContainer toasts={toasts} removeToast={removeToast} />
-        <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
-          <div className="flex items-center justify-center gap-2 mb-6">
-            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center font-black text-white text-xl shadow-lg shadow-indigo-600/30">
-              A
-            </div>
-            <div>
+        <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl text-center">
+          <div className="flex items-center justify-center gap-2 mb-4">
+            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center font-black text-white text-xl">A</div>
+            <div className="text-left">
               <h1 className="text-lg font-bold text-white leading-tight">AuraFlow POS</h1>
               <p className="text-[11px] text-slate-400">Facturación DGT v4.4 • Copiloto IA</p>
             </div>
           </div>
-
-          <div className="flex border-b border-slate-800 mb-6">
+          <p className="text-sm text-slate-300 mb-5">Usa tu cuenta única de AuraFlow. En el primer acceso, tu negocio se enlaza con el correo verificado.</p>
+          {authError && <div className="p-3 bg-rose-500/15 border border-rose-500/30 rounded-xl text-rose-300 text-xs mb-4">{authError}</div>}
+          <button
+            type="button"
+            onClick={() => { window.location.href = `https://id.auraflowtech.lat/?next=${encodeURIComponent(window.location.href)}`; }}
+            className="w-full py-3 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-xl transition text-xs"
+          >
+            Continuar con AuraFlow ID
+          </button>
+          <div className="pt-4 mt-4 border-t border-slate-800">
             <button
-              onClick={() => { setAuthMode("login"); setAuthError(""); }}
-              className={`flex-1 pb-3 text-xs font-bold transition border-b-2 ${authMode === 'login' ? 'border-indigo-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
+              type="button"
+              disabled={authLoading}
+              onClick={handleDemoLogin}
+              className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition"
             >
-              Iniciar Sesión
-            </button>
-            <button
-              onClick={() => { setAuthMode("register"); setAuthError(""); }}
-              className={`flex-1 pb-3 text-xs font-bold transition border-b-2 ${authMode === 'register' ? 'border-indigo-500 text-white' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
-            >
-              Crear Nuevo Negocio
+              {authLoading ? "Cargando demo…" : "Probar demo de solo lectura"}
             </button>
           </div>
-
-          {authError && (
-            <div className="p-3 bg-rose-500/15 border border-rose-500/30 rounded-xl text-rose-300 text-xs mb-4">
-              {authError}
-            </div>
-          )}
-
-          {authMode === "login" ? (
-            <form onSubmit={submitLogin} className="space-y-4 text-xs">
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Correo Electrónico:</label>
-                <input
-                  required
-                  type="email"
-                  name="email"
-                  defaultValue="demo@auraflowtech.lat"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Contraseña:</label>
-                <input
-                  required
-                  type="password"
-                  name="password"
-                  defaultValue="demo1234"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-xl shadow-lg shadow-indigo-600/30 transition text-xs"
-              >
-                {authLoading ? "Verificando..." : "Entrar al Sistema"}
-              </button>
-
-              <div className="pt-2 border-t border-slate-800 text-center">
-                <button
-                  type="button"
-                  onClick={handleDemoLogin}
-                  className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition"
-                >
-                  🚀 Probar Demo Rápido (Modo Viewer)
-                </button>
-              </div>
-            </form>
-          ) : (
-            <form onSubmit={submitRegister} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Nombre Comercial del Negocio:</label>
-                <input required name="business_name" placeholder="Ej: Soda & Cafetería El Valle" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
-              </div>
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Giro de Actividad:</label>
-                <select name="business_type" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white">
-                  <option value="supermarket">Supermercado & Abarrotes</option>
-                  <option value="restaurant">Restaurante & Cafetería</option>
-                  <option value="retail">Tienda & Ropa Retail</option>
-                  <option value="services">Taller & Servicios</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Correo Electrónico:</label>
-                <input required type="email" name="email" placeholder="admin@comercio.cr" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
-              </div>
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">Contraseña (mínimo 8 caracteres):</label>
-                <input required minLength="8" type="password" name="password" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
-              </div>
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">PIN del Administrador (4 a 6 dígitos, no 1234):</label>
-                <input required minLength="4" maxLength="6" type="password" name="admin_pin" placeholder="Ej: 9876" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
-              </div>
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-xl shadow-lg shadow-indigo-600/30 transition text-xs mt-2"
-              >
-                {authLoading ? "Creando Negocio..." : "Crear mi Negocio POS"}
-              </button>
-            </form>
-          )}
         </div>
       </div>
     );

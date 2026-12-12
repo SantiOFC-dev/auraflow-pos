@@ -39,6 +39,7 @@ function initMasterDb() {
       business_type TEXT NOT NULL DEFAULT 'supermarket',
       email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
+      identity_subject TEXT,
       plan TEXT NOT NULL DEFAULT 'pro',
       status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
@@ -53,11 +54,18 @@ function initMasterDb() {
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       expires_at TEXT,
       last_seen TEXT,
+      identity_subject TEXT,
       FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
     );
   `);
 
-  // Migración segura: agregar columnas expires_at y last_seen si no existen
+  const tenantCols = masterDb.prepare("PRAGMA table_info(tenants)").all().map(c => c.name);
+  if (!tenantCols.includes("identity_subject")) {
+    masterDb.exec("ALTER TABLE tenants ADD COLUMN identity_subject TEXT;");
+  }
+  masterDb.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_identity_subject ON tenants(identity_subject) WHERE identity_subject IS NOT NULL;");
+
+  // Migraciones seguras de sesiones existentes.
   const sessionCols = masterDb.prepare("PRAGMA table_info(sessions)").all().map(c => c.name);
   if (!sessionCols.includes("expires_at")) {
     masterDb.exec("ALTER TABLE sessions ADD COLUMN expires_at TEXT;");
@@ -65,6 +73,11 @@ function initMasterDb() {
   if (!sessionCols.includes("last_seen")) {
     masterDb.exec("ALTER TABLE sessions ADD COLUMN last_seen TEXT;");
   }
+  if (!sessionCols.includes("identity_subject")) {
+    masterDb.exec("ALTER TABLE sessions ADD COLUMN identity_subject TEXT;");
+  }
+  // Retire legacy password sessions; the public demo viewer remains read-only.
+  masterDb.prepare("DELETE FROM sessions WHERE identity_subject IS NULL AND user_role <> 'viewer'").run();
 
   // Create default demo tenant if empty
   const demoTenant = masterDb.prepare("SELECT id FROM tenants WHERE slug = 'demo'").get();
@@ -565,6 +578,68 @@ function registerTenant({ business_name, business_type = "supermarket", email, p
   };
 }
 
+// Exchange a verified AuraFlow ID identity for a tenant-scoped POS session.
+function loginTenantWithIdentity(identity) {
+  const subject = String(identity?.id || "").trim();
+  const email = String(identity?.email || "").trim().toLowerCase();
+  if (!subject || !EMAIL_RE.test(email) || !["ACTIVE", "TRIAL"].includes(identity.status)) {
+    throw new Error("Identidad AuraFlow ID inválida o inactiva");
+  }
+
+  let tenant = masterDb.prepare("SELECT * FROM tenants WHERE identity_subject = ? AND status = 'active'").get(subject);
+  if (!tenant) {
+    tenant = masterDb.prepare("SELECT * FROM tenants WHERE email = ? AND status = 'active' AND slug <> 'demo'").get(email);
+    const demoTenant = masterDb.prepare("SELECT id FROM tenants WHERE email = ? AND slug = 'demo'").get(email);
+    if (demoTenant) throw new Error("La cuenta demo POS no se puede enlazar a AuraFlow ID");
+    if (tenant?.identity_subject && tenant.identity_subject !== subject) {
+      throw new Error("El negocio POS ya está enlazado a otra identidad AuraFlow ID");
+    }
+  }
+
+  let createdSession = null;
+  if (!tenant) {
+    let adminPin = randomPin(6);
+    while (validatePin(adminPin, { label: "PIN del administrador" })) adminPin = randomPin(6);
+    createdSession = registerTenant({
+      business_name: String(identity.business_name || identity.name || email).trim().slice(0, 100),
+      business_type: "services",
+      email,
+      password: crypto.randomBytes(32).toString("hex"),
+      admin_name: String(identity.name || identity.business_name || "Administrador").trim().slice(0, 80),
+      admin_pin: adminPin
+    });
+    tenant = masterDb.prepare("SELECT * FROM tenants WHERE id = ?").get(createdSession.tenant.id);
+  }
+
+  if (!tenant || tenant.status !== "active") throw new Error("El negocio POS no está activo");
+  if (!tenant.identity_subject) {
+    masterDb.prepare("UPDATE tenants SET identity_subject = ? WHERE id = ? AND identity_subject IS NULL").run(subject, tenant.id);
+    tenant = masterDb.prepare("SELECT * FROM tenants WHERE id = ?").get(tenant.id);
+  }
+  if (tenant.identity_subject !== subject) throw new Error("No se pudo vincular la identidad AuraFlow ID al negocio POS");
+
+  if (createdSession) {
+    masterDb.prepare("UPDATE sessions SET identity_subject = ? WHERE token = ?").run(subject, createdSession.token);
+    const safeTenant = masterDb.prepare("SELECT id, slug, business_name, business_type, email, plan FROM tenants WHERE id = ?").get(tenant.id);
+    return { tenant: safeTenant, token: createdSession.token, user: createdSession.user };
+  }
+
+  const tenantDb = getTenantDb(tenant.id);
+  const adminUser = tenantDb.prepare("SELECT id, username, name, role FROM users WHERE role = 'admin' AND active = 1 ORDER BY id ASC LIMIT 1").get()
+    || tenantDb.prepare("SELECT id, username, name, role FROM users WHERE active = 1 ORDER BY id ASC LIMIT 1").get();
+  if (!adminUser) throw new Error("El negocio POS no tiene usuarios activos");
+  const token = `pos_tok_${Date.now()}_${crypto.randomBytes(24).toString("hex")}`;
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+  masterDb.prepare(`INSERT INTO sessions (token, tenant_id, user_id, user_name, user_role, expires_at, last_seen, identity_subject) VALUES (?, ?, ?, ?, 'admin', ?, ?, ?)`)
+    .run(token, tenant.id, adminUser.id, adminUser.name, expiresAt, nowIso, subject);
+  return {
+    tenant: { id: tenant.id, slug: tenant.slug, business_name: tenant.business_name, business_type: tenant.business_type, email: tenant.email, plan: tenant.plan },
+    token,
+    user: { id: adminUser.id, username: adminUser.username, name: adminUser.name, role: "admin" }
+  };
+}
+
 // Authenticate tenant user
 async function loginTenant({ email, password }) {
   const cleanEmail = email.trim().toLowerCase();
@@ -655,6 +730,7 @@ module.exports = {
   getTenantDb,
   registerTenant,
   loginTenant,
+  loginTenantWithIdentity,
   createDemoSession,
   hashPassword,
   TENANTS_DIR

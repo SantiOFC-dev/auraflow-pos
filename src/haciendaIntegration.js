@@ -134,10 +134,10 @@ async function emitirDocumentoHacienda({
       const lines = items.map((it, idx) => ({
         line_number: idx + 1,
         code: it.barcode || it.sku || `PRD-${it.product_id}`,
-        cabys_code: String(it.cabys_code || it.cabys || "8314100000000").replace(/\D/g, "").padEnd(13, "0").slice(0, 13),
+        cabys: String(it.cabys_code || it.cabys || "8314100000000").replace(/\D/g, "").padEnd(13, "0").slice(0, 13),
         description: it.product_name,
         quantity: Number(it.quantity) || 1,
-        unit_measure: it.unit === "serv" ? "Sp" : it.unit === "kg" ? "Kg" : "Unid",
+        unit: it.unit === "serv" ? "Sp" : it.unit === "kg" ? "Kg" : "Unid",
         unit_price: round2(it.unit_price),
         tax_rate_code: getTaxRateCode(it.tax_rate),
         tax_rate: Number(it.tax_rate) || 0,
@@ -149,10 +149,10 @@ async function emitirDocumentoHacienda({
         lines.push({
           line_number: lines.length + 1,
           code: "SRV-LEY-10",
-          cabys_code: "8314100000000",
+          cabys: "8314100000000",
           description: "10% Servicio de Restaurante (Ley)",
           quantity: 1,
-          unit_measure: "Sp",
+          unit: "Sp",
           unit_price: round2(totals.serviceCharge),
           tax_rate_code: "01", // 0% con derecho a crédito / exento
           tax_rate: 0,
@@ -165,10 +165,10 @@ async function emitirDocumentoHacienda({
         payment_method: paymentMethod,
         currency: businessConfig.currency || "CRC",
         exchange_rate: 1.0,
-        receiver_name: customer.name || "Cliente Contado",
-        receiver_id_type: customer.id_type || "01",
-        receiver_id_number: customer.id_number ? String(customer.id_number).replace(/\D/g, "") : "",
-        receiver_email: customer.email || "",
+        client_name: customer.name || "Cliente Contado",
+        client_id_type: customer.id_type || "01",
+        client_id_number: customer.id_number ? String(customer.id_number).replace(/\D/g, "") : "",
+        client_email: customer.email || "",
         notes: "Emitido desde AuraFlow POS",
         lines
       };
@@ -182,9 +182,14 @@ async function emitirDocumentoHacienda({
         payload.ref_reason = reference.reason || "Anulación solicitada por el comercio";
       }
 
+      const headers = { "Content-Type": "application/json" };
+      if (process.env.FACTURADOR_SERVICE_TOKEN) {
+        headers["X-Service-Token"] = process.env.FACTURADOR_SERVICE_TOKEN;
+      }
+
       const invRes = await fetch(`${haciendaApiUrl}/api/invoices`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(5000)
       });
